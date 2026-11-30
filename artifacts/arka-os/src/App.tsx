@@ -958,21 +958,12 @@ export function getEffectivePresence(person?: Person | null, currentActorId?: st
   if (person.presence === 'Lunch') return 'Lunch';
   if (person.presence === 'Idle') return 'Idle';
 
-  // 3. Active open session today in sessions list
-  if (sessions && sessions.length > 0) {
-    const todayStr = TODAY;
-    const localTodayStr = new Date().toLocaleDateString('en-CA');
-    const activeSession = sessions.find(s => s.userId === person.id && (s.date === todayStr || s.date === localTodayStr) && !s.logoutAt);
-    if (activeSession) {
-      return (person.presence && person.presence !== 'Offline') ? person.presence : 'Online';
-    }
-  }
+  const todayStr = TODAY;
+  const localTodayStr = new Date().toLocaleDateString('en-CA');
+  const hasActiveSession = Boolean(sessions && sessions.some(s => s.userId === person.id && (s.date === todayStr || s.date === localTodayStr) && !s.logoutAt));
 
-  // 4. Marked Online in directory or Firestore
-  if (person.presence === 'Online') {
-    const todayStr = TODAY;
-    const localTodayStr = new Date().toLocaleDateString('en-CA');
-    // Only offline if they explicitly logged out TODAY after their last login:
+  // If marked Online or has active session today, verify they were active within the last 5 minutes
+  if (person.presence === 'Online' || hasActiveSession) {
     if (person.logoutAt && person.loginAt) {
       const isLogoutToday = person.logoutAt.startsWith(todayStr) || person.logoutAt.startsWith(localTodayStr);
       try {
@@ -981,20 +972,23 @@ export function getEffectivePresence(person?: Person | null, currentActorId?: st
         }
       } catch {}
     }
-    // Only offline if stale (> 24 hours without activity)
+
     const ts = person.lastActiveAt || person.loginAt;
     if (ts) {
       try {
         const elapsedMs = Date.now() - new Date(ts).getTime();
-        if (!isNaN(elapsedMs) && elapsedMs > 24 * 60 * 60 * 1000) {
+        // If no heartbeat for > 5 minutes, employee is Offline
+        if (!isNaN(elapsedMs) && elapsedMs > 5 * 60 * 1000) {
           return 'Offline';
         }
       } catch {}
+    } else {
+      return 'Offline';
     }
     return 'Online';
   }
 
-  return (person.presence && person.presence !== 'Offline') ? person.presence : 'Offline';
+  return 'Offline';
 }
 function hours(minutes: number) { return `${Math.floor(minutes / 60)}h ${minutes % 60}m`; }
 function formatTimestamp(isoString?: string | null) {
@@ -8610,7 +8604,7 @@ function AppRouter() {
           map.set(u.id, { 
             ...(existing || {}), 
             ...u,
-            presence: isLocalActiveBreak ? existing.presence : (u.presence || existing?.presence || 'Online'),
+            presence: isLocalActiveBreak ? existing.presence : (u.presence || existing?.presence || 'Offline'),
             logoutAt: (u.presence && u.presence !== 'Offline') ? null : (u.logoutAt !== undefined ? u.logoutAt : existing?.logoutAt)
           } as Person);
         });

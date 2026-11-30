@@ -105,12 +105,13 @@ export function EmployeeLoginTracker({
 
       const activeSess = todaySessions.find((s) => !s.logoutAt);
 
+      const isCurrentActor = member.id === actor.id;
       const firstLogin =
         todaySessions[0]?.loginAt ||
         (member.loginAt && (member.loginAt.startsWith(TODAY) || member.loginAt.startsWith(localToday))
           ? member.loginAt
           : null) ||
-        (effectivePres === 'Online' ? member.loginAt || new Date().toISOString() : null);
+        (isCurrentActor && effectivePres === 'Online' ? member.loginAt || new Date().toISOString() : null);
 
       const lastLogout = member.logoutAt && todaySessions.length > 0 && !activeSess ? member.logoutAt : null;
 

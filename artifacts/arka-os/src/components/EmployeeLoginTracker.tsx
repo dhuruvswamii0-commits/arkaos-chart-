@@ -108,7 +108,7 @@ export function EmployeeLoginTracker({
       const isCurrentActor = member.id === actor.id;
       const firstLogin =
         todaySessions[0]?.loginAt ||
-        (member.loginAt && (member.loginAt.startsWith(TODAY) || member.loginAt.startsWith(localToday))
+        (effectivePres !== 'Offline' && member.loginAt && (member.loginAt.startsWith(TODAY) || member.loginAt.startsWith(localToday))
           ? member.loginAt
           : null) ||
         (isCurrentActor && effectivePres === 'Online' ? member.loginAt || new Date().toISOString() : null);

@@ -23,7 +23,7 @@
       "department": "Social Media",
       "managerId": null,
       "password": "1234",
-      "presence": "Online",
+      "presence": "Offline",
       "loginAt": "2026-11-30T07:03:23.938Z",
       "logoutAt": null,
       "lastActiveAt": "2026-11-30T07:03:23.942Z"
@@ -51,7 +51,7 @@
       "department": "Operations",
       "managerId": null,
       "password": "1234",
-      "presence": "Online",
+      "presence": "Offline",
       "loginAt": "2026-11-30T07:03:10.155Z",
       "logoutAt": "2026-11-27T04:30:31.754Z",
       "lastActiveAt": "2026-12-01T08:39:07.730Z"
@@ -65,7 +65,7 @@
       "department": "Creative & Design",
       "managerId": "person-1789544813478",
       "password": "1234",
-      "presence": "Online",
+      "presence": "Offline",
       "loginAt": "2026-11-30T07:03:37.233Z",
       "logoutAt": null,
       "lastActiveAt": "2026-11-30T07:03:37.238Z"
@@ -79,7 +79,7 @@
       "department": "Video Production",
       "managerId": "usr_founder_eshwar",
       "password": "1234",
-      "presence": "Online",
+      "presence": "Offline",
       "loginAt": "2026-11-30T07:03:40.953Z",
       "logoutAt": null,
       "lastActiveAt": "2026-11-30T07:03:40.957Z"
@@ -149,7 +149,7 @@
       "department": "Creative & Design",
       "managerId": "person-1789544813478",
       "password": "1234",
-      "presence": "Online",
+      "presence": "Offline",
       "loginAt": "2026-11-30T07:03:57.825Z",
       "logoutAt": null,
       "lastActiveAt": "2026-11-30T07:03:57.830Z"
@@ -177,7 +177,7 @@
       "department": "Video Production",
       "managerId": "usr_founder_eshwar",
       "password": "1234",
-      "presence": "Online",
+      "presence": "Offline",
       "loginAt": "2026-11-30T07:04:05.030Z",
       "logoutAt": null,
       "lastActiveAt": "2026-11-30T07:04:05.035Z"

@@ -210,13 +210,14 @@ function loadStore($file) {
     if (!isset($data['leads']) || !is_array($data['leads'])) { $data['leads'] = []; $needsSave = true; }
 
     // 1. Self-heal and protect Master Users: ensure real names and real executive roles
+    // NEVER initialize missing users as Online — they are Offline until they actually log in!
     foreach ($MASTER_USERS as $uid => $canonical) {
         if (!isset($data['users'][$uid])) {
             $data['users'][$uid] = array_merge($canonical, [
-                'presence' => 'Online',
-                'loginAt' => date('c'),
+                'presence' => 'Offline',
+                'loginAt' => null,
                 'logoutAt' => null,
-                'lastActiveAt' => date('c')
+                'lastActiveAt' => null
             ]);
             $needsSave = true;
         } else {
@@ -666,23 +667,49 @@ if (($method === 'GET' && empty($action)) || $action === 'get' || $type === 'get
     $now = time();
     $updated = false;
 
-    // Auto-detect idle/offline users who haven't sent heartbeat in 30 minutes (1800s)
+    // Auto-detect offline users who haven't sent heartbeat in 5 minutes (300s)
+    // and self-heal any bulk auto-seeded fake loginAt timestamps with no real session
     $todayDate = date('Y-m-d');
+    $loginAtCounts = [];
+    foreach ($store['users'] as $uid => $u) {
+        if (!empty($u['loginAt'])) {
+            $k = substr($u['loginAt'], 0, 16); // same minute
+            $loginAtCounts[$k] = isset($loginAtCounts[$k]) ? $loginAtCounts[$k] + 1 : 1;
+        }
+    }
+
     foreach ($store['users'] as $uid => &$u) {
-        if (isset($u['presence']) && $u['presence'] !== 'Offline') {
-            $hasActiveSession = false;
-            if (isset($store['sessions']) && is_array($store['sessions'])) {
-                foreach ($store['sessions'] as $sess) {
-                    if (isset($sess['userId']) && $sess['userId'] === $uid && isset($sess['date']) && $sess['date'] === $todayDate && empty($sess['logoutAt'])) {
-                        $hasActiveSession = true;
-                        break;
-                    }
+        $hasTodaySession = false;
+        if (isset($store['sessions']) && is_array($store['sessions'])) {
+            foreach ($store['sessions'] as $sess) {
+                if (isset($sess['userId']) && $sess['userId'] === $uid && isset($sess['date']) && $sess['date'] === $todayDate) {
+                    $hasTodaySession = true;
+                    break;
                 }
             }
-            $lastActive = isset($u['lastActiveAt']) ? strtotime($u['lastActiveAt']) : 0;
-            if (!$hasActiveSession && $lastActive > 0 && ($now - $lastActive) > 1800) {
+        }
+
+        // Heal bulk auto-seeded fake logins (4+ users sharing exact same login minute with no session)
+        if (!$hasTodaySession && !empty($u['loginAt'])) {
+            $k = substr($u['loginAt'], 0, 16);
+            if (isset($loginAtCounts[$k]) && $loginAtCounts[$k] >= 4) {
                 $u['presence'] = 'Offline';
-                $u['logoutAt'] = date('c', $lastActive);
+                $u['loginAt'] = null;
+                $u['logoutAt'] = null;
+                $u['lastActiveAt'] = null;
+                $updated = true;
+                continue;
+            }
+        }
+
+        if (isset($u['presence']) && $u['presence'] !== 'Offline') {
+            $lastActive = !empty($u['lastActiveAt']) ? strtotime($u['lastActiveAt']) : 0;
+            $timeoutSec = ($u['presence'] === 'Break' || $u['presence'] === 'Lunch') ? 5400 : 300;
+            if ($lastActive === 0 || ($now - $lastActive) > $timeoutSec) {
+                $u['presence'] = 'Offline';
+                if ($lastActive > 0) {
+                    $u['logoutAt'] = date('c', $lastActive);
+                }
                 $updated = true;
             }
         }
@@ -814,7 +841,8 @@ if ($type === 'addUser' || $type === 'updateUser') {
         'id' => $userId,
         'name' => $name,
         'role' => $role,
-        'lastActiveAt' => date('c')
+        'presence' => isset($existing['presence']) ? $existing['presence'] : (isset($user['presence']) ? $user['presence'] : 'Offline'),
+        'lastActiveAt' => isset($existing['lastActiveAt']) ? $existing['lastActiveAt'] : null
     ]);
     saveStore($dataFile, $store);
 

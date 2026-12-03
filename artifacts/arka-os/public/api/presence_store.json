@@ -23,10 +23,10 @@
       "department": "Social Media",
       "managerId": null,
       "password": "1234",
-      "presence": "Offline",
-      "loginAt": "2026-10-28T04:24:14.186Z",
-      "logoutAt": "2026-10-27T13:55:51.594Z",
-      "lastActiveAt": "2026-11-13T04:53:32.605Z"
+      "presence": "Online",
+      "loginAt": "2026-11-30T07:03:23.938Z",
+      "logoutAt": null,
+      "lastActiveAt": "2026-11-30T07:03:23.942Z"
     },
     "person-1789544851698": {
       "id": "person-1789544851698",
@@ -51,10 +51,10 @@
       "department": "Operations",
       "managerId": null,
       "password": "1234",
-      "presence": "Offline",
-      "loginAt": "2026-11-25T10:41:17.720Z",
+      "presence": "Online",
+      "loginAt": "2026-11-30T07:03:10.155Z",
       "logoutAt": "2026-11-27T04:30:31.754Z",
-      "lastActiveAt": "2026-11-27T04:30:31.760Z"
+      "lastActiveAt": "2026-12-01T08:39:07.730Z"
     },
     "person-1789549176116": {
       "id": "person-1789549176116",
@@ -65,10 +65,10 @@
       "department": "Creative & Design",
       "managerId": "person-1789544813478",
       "password": "1234",
-      "presence": "Offline",
-      "loginAt": "2026-10-28T11:58:38.869Z",
-      "logoutAt": "2026-10-28T11:51:00.005Z",
-      "lastActiveAt": "2026-11-13T04:53:32.605Z"
+      "presence": "Online",
+      "loginAt": "2026-11-30T07:03:37.233Z",
+      "logoutAt": null,
+      "lastActiveAt": "2026-11-30T07:03:37.238Z"
     },
     "person-1789544916637": {
       "id": "person-1789544916637",
@@ -79,10 +79,10 @@
       "department": "Video Production",
       "managerId": "usr_founder_eshwar",
       "password": "1234",
-      "presence": "Offline",
-      "loginAt": "2026-10-27T05:17:14.325Z",
-      "logoutAt": "2026-10-27T14:18:00.017Z",
-      "lastActiveAt": "2026-11-13T04:53:32.605Z"
+      "presence": "Online",
+      "loginAt": "2026-11-30T07:03:40.953Z",
+      "logoutAt": null,
+      "lastActiveAt": "2026-11-30T07:03:40.957Z"
     },
     "usr_founder": {
       "id": "usr_founder",
@@ -149,10 +149,10 @@
       "department": "Creative & Design",
       "managerId": "person-1789544813478",
       "password": "1234",
-      "presence": "Offline",
-      "loginAt": "2026-10-28T04:42:47.347Z",
-      "logoutAt": "2026-10-26T13:18:13.201Z",
-      "lastActiveAt": "2026-11-13T04:53:32.605Z"
+      "presence": "Online",
+      "loginAt": "2026-11-30T07:03:57.825Z",
+      "logoutAt": null,
+      "lastActiveAt": "2026-11-30T07:03:57.830Z"
     },
     "person-1789738156900": {
       "id": "person-1789738156900",
@@ -177,10 +177,10 @@
       "department": "Video Production",
       "managerId": "usr_founder_eshwar",
       "password": "1234",
-      "presence": "Offline",
-      "loginAt": "2026-10-28T04:25:12.412Z",
-      "logoutAt": "2026-10-26T13:40:00.010Z",
-      "lastActiveAt": "2026-11-13T04:53:32.605Z"
+      "presence": "Online",
+      "loginAt": "2026-11-30T07:04:05.030Z",
+      "logoutAt": null,
+      "lastActiveAt": "2026-11-30T07:04:05.035Z"
     },
     "person-abhishek-kn": {
       "id": "person-abhishek-kn",
@@ -212,6 +212,46 @@
     }
   },
   "sessions": [
+    {
+      "id": "ses-1796022245033-person-1789738443448",
+      "userId": "person-1789738443448",
+      "date": "2026-11-30",
+      "loginAt": "2026-11-30T07:04:05.030Z",
+      "logoutAt": null,
+      "durationMinutes": 0
+    },
+    {
+      "id": "ses-1796022220955-person-1789544916637",
+      "userId": "person-1789544916637",
+      "date": "2026-11-30",
+      "loginAt": "2026-11-30T07:03:40.953Z",
+      "logoutAt": null,
+      "durationMinutes": 0
+    },
+    {
+      "id": "ses-1796022217235-person-1789549176116",
+      "userId": "person-1789549176116",
+      "date": "2026-11-30",
+      "loginAt": "2026-11-30T07:03:37.233Z",
+      "logoutAt": null,
+      "durationMinutes": 0
+    },
+    {
+      "id": "ses-1796022203940-person-1789544813478",
+      "userId": "person-1789544813478",
+      "date": "2026-11-30",
+      "loginAt": "2026-11-30T07:03:23.938Z",
+      "logoutAt": null,
+      "durationMinutes": 0
+    },
+    {
+      "id": "ses-1796022190158-usr_founder_eshwar",
+      "userId": "usr_founder_eshwar",
+      "date": "2026-11-30",
+      "loginAt": "2026-11-30T07:03:10.155Z",
+      "logoutAt": null,
+      "durationMinutes": 0
+    },
     {
       "id": "ses-1795603277721-usr_founder_eshwar",
       "userId": "usr_founder_eshwar",

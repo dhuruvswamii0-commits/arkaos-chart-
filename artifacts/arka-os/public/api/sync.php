@@ -766,16 +766,13 @@ if ($type === 'auth' || $type === 'login') {
     }
 
     if ($matchedUser) {
-        $storedPass = isset($matchedUser['password']) ? $matchedUser['password'] : '';
-        $isFounder = isset($matchedUser['role']) && $matchedUser['role'] === 'Founder';
-        $isHr = isset($matchedUser['role']) && $matchedUser['role'] === 'HR Manager';
+        $storedPass = isset($matchedUser['password']) ? trim($matchedUser['password']) : '';
+        $isDefaultPass = empty($storedPass) || in_array($storedPass, ['1234', '123456', 'admin1234'], true);
 
         $isValid = false;
-        if ($isFounder && ($password === 'admin1234' || $password === '1234' || $password === '123456' || $password === $storedPass)) {
+        if (!empty($storedPass) && $password === $storedPass) {
             $isValid = true;
-        } else if ($isHr && ($password === '1234' || $password === 'admin1234' || $password === '123456' || $password === $storedPass)) {
-            $isValid = true;
-        } else if (!$isFounder && !$isHr && ($password === $storedPass || $password === '123456' || $password === '1234' || empty($storedPass))) {
+        } else if ($isDefaultPass && in_array($password, ['1234', '123456', 'admin1234'], true)) {
             $isValid = true;
         }
 

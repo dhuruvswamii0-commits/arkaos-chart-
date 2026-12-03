@@ -8418,10 +8418,6 @@ function AppRouter() {
                 let computedPres: Presence;
                 if (isCurrentActor) {
                   computedPres = (existing.presence && existing.presence !== 'Offline') ? existing.presence : 'Online';
-                } else if (u.presence && u.presence !== 'Offline') {
-                  computedPres = u.presence as Presence;
-                } else if (existing.presence && existing.presence !== 'Offline') {
-                  computedPres = existing.presence;
                 } else {
                   computedPres = (u.presence || 'Offline') as Presence;
                 }
@@ -8437,6 +8433,7 @@ function AppRouter() {
                   name: safeName,
                   role: safeRole,
                   title: safeTitle,
+                  password: u.password || existing.password,
                   presence: computedPres,
                   loginAt: u.loginAt || existing.loginAt,
                   logoutAt: (computedPres !== 'Offline') ? null : (u.logoutAt !== undefined ? u.logoutAt : existing.logoutAt),
@@ -8488,10 +8485,6 @@ function AppRouter() {
                 let computedPres: Presence;
                 if (isCurrentActor) {
                   computedPres = (existing.presence && existing.presence !== 'Offline') ? existing.presence : 'Online';
-                } else if (u.presence && u.presence !== 'Offline') {
-                  computedPres = u.presence as Presence;
-                } else if (existing.presence && existing.presence !== 'Offline') {
-                  computedPres = existing.presence;
                 } else {
                   computedPres = (u.presence || 'Offline') as Presence;
                 }
@@ -8507,6 +8500,7 @@ function AppRouter() {
                   name: safeName,
                   role: safeRole,
                   title: safeTitle,
+                  password: u.password || existing.password,
                   presence: computedPres,
                   loginAt: u.loginAt || existing.loginAt,
                   logoutAt: (computedPres !== 'Offline') ? null : (u.logoutAt !== undefined ? u.logoutAt : existing.logoutAt),
@@ -9455,29 +9449,69 @@ function AppRouter() {
     } catch {}
   };
   const updatePersonPassword = async (personId: string, newPass: string) => {
+    const cleanPass = (newPass || '').trim();
+    if (!cleanPass) return;
+    const existing = (directory || []).find((p) => p.id === personId) ||
+                     initialPeople.find((p) => p.id === personId) ||
+                     MIGRATED_PEOPLE.find((p) => p.id === personId);
+    const updatedUser: Person | null = existing ? { ...existing, password: cleanPass } : null;
+
+    // 1. Instant local state update
+    setDirectory((all) => all.map((p) => p.id === personId ? { ...p, password: cleanPass } : p));
+
+    // 2. Persist to localStorage, Hostinger, and Firebase Firestore
+    if (updatedUser) {
+      saveCustomEmployee(updatedUser);
+      void syncUserToHostinger(updatedUser);
+      void syncUserToFirestore(updatedUser);
+    }
+
+    toast({
+      title: 'Password Updated',
+      description: `Login password updated and synced for ${existing?.name || personId}.`
+    });
+
+    // 3. Background local/API server update
     try {
       const token = getStoredToken();
-      const res = await fetch(`${API_BASE}/people/${personId}/password`, {
+      await fetch(`${API_BASE}/people/${personId}/password`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {})
         },
-        body: JSON.stringify({ password: newPass })
+        body: JSON.stringify({ password: cleanPass })
       });
-      if (res.ok) {
-        setDirectory((all) => all.map(p => p.id === personId ? { ...p, password: newPass } : p));
-      } else {
-        console.error("Failed to update password", await res.text());
-      }
     } catch (err) {
-      console.error("Error updating password", err);
+      console.warn("Background password PATCH notice:", err);
     }
   };
   const updatePersonRole = async (personId: string, newRole: Role) => {
+    const existing = (directory || []).find((p) => p.id === personId) ||
+                     initialPeople.find((p) => p.id === personId) ||
+                     MIGRATED_PEOPLE.find((p) => p.id === personId);
+    const nextTitle = newRole === 'HR Manager' ? 'Head of People & HR Operations' : (existing?.title || newRole);
+    const updatedUser: Person | null = existing ? { ...existing, role: newRole, title: nextTitle } : null;
+
+    // 1. Instant local state update
+    setDirectory((all) => all.map((p) => p.id === personId ? { ...p, role: newRole, title: nextTitle } : p));
+
+    // 2. Persist to localStorage, Hostinger, and Firebase Firestore
+    if (updatedUser) {
+      saveCustomEmployee(updatedUser);
+      void syncUserToHostinger(updatedUser);
+      void syncUserToFirestore(updatedUser);
+    }
+
+    toast({
+      title: 'Role Updated',
+      description: `${existing?.name || personId} is now assigned as ${newRole}.`
+    });
+
+    // 3. Background local/API server update
     try {
       const token = getStoredToken();
-      const res = await fetch(`${API_BASE}/people/${personId}/role`, {
+      await fetch(`${API_BASE}/people/${personId}/role`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -9485,13 +9519,8 @@ function AppRouter() {
         },
         body: JSON.stringify({ role: newRole })
       });
-      if (res.ok) {
-        setDirectory((all) => all.map(p => p.id === personId ? { ...p, role: newRole, title: newRole === 'HR Manager' ? 'Head of People & HR Operations' : p.title } : p));
-      } else {
-        console.error("Failed to update role", await res.text());
-      }
     } catch (err) {
-      console.error("Error updating role", err);
+      console.warn("Background role PATCH notice:", err);
     }
   };
   const deletePerson = async (personId: string) => {
@@ -9773,30 +9802,6 @@ function AppRouter() {
     let authenticatedUser: Person | null = null;
     let userToken: string | null = null;
 
-    // 0. Direct high-priority authentication for core roles (Monika, Eshwar, Sanjana/HR, etc.)
-    const directAuth = authenticateDemoUser(cleanEmail, cleanPassword);
-    if (directAuth) {
-      const canonical = initialPeople.find(p => p.id === directAuth.id) ||
-                        MIGRATED_PEOPLE.find(p => p.id === directAuth.id) ||
-                        directory.find(p => p.id === directAuth.id);
-      if (canonical) {
-        authenticatedUser = { ...canonical, role: directAuth.role, name: directAuth.name };
-      } else {
-        authenticatedUser = {
-          id: directAuth.id,
-          name: directAuth.name,
-          email: cleanEmail,
-          role: directAuth.role,
-          title: directAuth.role === 'Founder' ? 'Founder / CEO' : 'Head of People & HR Operations',
-          managerId: null,
-          presence: 'Online',
-          sessionMinutes: 0,
-          taskMinutes: 0,
-        } as Person;
-      }
-      userToken = `arka-token-${authenticatedUser.id}-${Date.now()}`;
-    }
-
     // Helper to test if a person record matches the login input
     const isPersonMatch = (p: any): boolean => {
       if (!p) return false;
@@ -9830,92 +9835,126 @@ function AppRouter() {
       return false;
     };
 
-    // 1. Check registered employee roster across all known records if not already authenticated
-    if (!authenticatedUser) {
-      const storedCustom = getStoredCustomEmployees();
-      const allKnown = [...directory, ...initialPeople, ...MIGRATED_PEOPLE, ...storedCustom];
-      let matched = allKnown.find(isPersonMatch);
+    const checkUserPassword = (userRecord: Person | null | undefined, passInput: string): boolean => {
+      if (!userRecord) return false;
+      const userPass = (userRecord.password || '').trim();
+      const isDefaultPass = !userPass || userPass === '1234' || userPass === '123456' || userPass === 'admin1234';
+      if (userPass && passInput === userPass) return true;
+      if (isDefaultPass && (passInput === '1234' || passInput === '123456' || passInput === 'admin1234')) return true;
+      return false;
+    };
 
-    // 2. If user is not yet in local memory, search live Hostinger backend users directly
-    if (!matched) {
-      try {
-        const liveHostinger = await fetchLiveSyncFromHostinger();
-        if (liveHostinger && liveHostinger.users) {
-          const remoteList = Object.values(liveHostinger.users);
-          const foundRemote = remoteList.find(isPersonMatch);
-          if (foundRemote) {
-            const canonical = initialPeople.find(p => p.id === (foundRemote as any).id) || MIGRATED_PEOPLE.find(p => p.id === (foundRemote as any).id);
-            const isCorruptedName = !(foundRemote as any).name || (foundRemote as any).name.startsWith('person-') || (foundRemote as any).name.startsWith('usr_');
-            const isDowngraded = canonical && (canonical.role === 'Founder' || canonical.role === 'HR Manager' || canonical.role === 'Manager') && (foundRemote as any).role === 'Team member';
-            matched = {
-              ...(canonical || {}),
-              ...(foundRemote as any),
-              name: isCorruptedName && canonical ? canonical.name : (foundRemote as any).name,
-              role: isDowngraded && canonical ? canonical.role : (foundRemote as any).role,
-              title: (!(foundRemote as any).title || (foundRemote as any).title === 'Team member') && canonical ? canonical.title : ((foundRemote as any).title || canonical?.title)
-            } as Person;
-            saveCustomEmployee(matched);
-            setDirectory((prev) => {
-              const m = new Map(prev.map(p => [p.id, p]));
-              m.set(matched!.id, matched!);
-              return Array.from(m.values());
-            });
-          }
-        }
-      } catch (err) {
-        console.warn('Hostinger live user search warning:', err);
-      }
+    // 1. Check freshest local records first (storedCustom overrides -> live directory -> canonical roster)
+    const storedCustom = getStoredCustomEmployees();
+    const localCandidates = [...storedCustom, ...directory, ...MIGRATED_PEOPLE, ...initialPeople];
+    let matched: Person | undefined = localCandidates.find(isPersonMatch);
+
+    // 2. If matched locally AND password validates right away, authenticate with 0ms latency
+    if (matched && checkUserPassword(matched, cleanPassword)) {
+      authenticatedUser = matched;
+      userToken = `arka-token-${matched.id}-${Date.now()}`;
     }
 
-    // 3. If still not found, check live Firestore database!
-    if (!matched) {
+    // 3. If not authenticated yet (new user OR password was updated on another device), check live Firebase Firestore & Hostinger
+    if (!authenticatedUser) {
+      const mergeCanonical = (remote: any): Person => {
+        const canonical = initialPeople.find(p => p.id === remote.id) || MIGRATED_PEOPLE.find(p => p.id === remote.id);
+        const isCorruptedName = !remote.name || String(remote.name).startsWith('person-') || String(remote.name).startsWith('usr_');
+        const isDowngraded = canonical && (canonical.role === 'Founder' || canonical.role === 'HR Manager' || canonical.role === 'Manager') && remote.role === 'Team member';
+        return {
+          ...(canonical || {}),
+          ...remote,
+          name: isCorruptedName && canonical ? canonical.name : (remote.name || canonical?.name || 'Team Member'),
+          role: isDowngraded && canonical ? canonical.role : (remote.role || canonical?.role || 'Team member'),
+          title: (!remote.title || remote.title === 'Team member') && canonical ? canonical.title : (remote.title || canonical?.title || 'Team member'),
+          password: remote.password || canonical?.password || ''
+        } as Person;
+      };
+
+      // Check live Firebase Firestore
       try {
-        const firestoreUsers = await fetchUsersFromFirestore();
-        if (Array.isArray(firestoreUsers)) {
-          const foundFirestore = firestoreUsers.find(isPersonMatch);
+        const firestoreUsers = await Promise.race([
+          fetchUsersFromFirestore(),
+          new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 3500))
+        ]);
+        if (Array.isArray(firestoreUsers) && firestoreUsers.length > 0) {
+          const foundFirestore = firestoreUsers.find((u) => isPersonMatch(u) || (matched && u?.id === matched.id));
           if (foundFirestore) {
-            matched = foundFirestore as Person;
-            saveCustomEmployee(matched);
+            const merged = mergeCanonical(foundFirestore);
+            matched = merged;
+            saveCustomEmployee(merged);
             setDirectory((prev) => {
               const m = new Map(prev.map(p => [p.id, p]));
-              m.set(matched!.id, matched!);
+              m.set(merged.id, { ...(m.get(merged.id) || {}), ...merged } as Person);
               return Array.from(m.values());
             });
+            if (checkUserPassword(merged, cleanPassword)) {
+              authenticatedUser = merged;
+              userToken = `arka-token-${merged.id}-${Date.now()}`;
+            }
           }
         }
       } catch (err) {
         console.warn('Firestore live user search warning:', err);
       }
+
+      // Check live Hostinger backend if still not authenticated
+      if (!authenticatedUser) {
+        try {
+          const liveHostinger = await Promise.race([
+            fetchLiveSyncFromHostinger(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+          ]);
+          if (liveHostinger && liveHostinger.users) {
+            const remoteList = Object.values(liveHostinger.users);
+            const foundRemote = remoteList.find((u) => isPersonMatch(u) || (matched && (u as any)?.id === matched.id));
+            if (foundRemote) {
+              const merged = mergeCanonical(foundRemote);
+              matched = merged;
+              saveCustomEmployee(merged);
+              setDirectory((prev) => {
+                const m = new Map(prev.map(p => [p.id, p]));
+                m.set(merged.id, { ...(m.get(merged.id) || {}), ...merged } as Person);
+                return Array.from(m.values());
+              });
+              if (checkUserPassword(merged, cleanPassword)) {
+                authenticatedUser = merged;
+                userToken = `arka-token-${merged.id}-${Date.now()}`;
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('Hostinger live user search warning:', err);
+        }
+      }
     }
 
-    // 4. If user was located, validate password against account record
-    if (matched) {
-      const isFounder = matched.role === 'Founder';
-      const isHr = matched.role === 'HR Manager';
-      const userPass = matched.password ? matched.password.trim() : '';
-
-      const isValidPassword =
-        cleanPassword === '1234' ||
-        cleanPassword === '123456' ||
-        cleanPassword === 'admin1234' ||
-        (userPass && cleanPassword === userPass) ||
-        !userPass;
-
-      if (isValidPassword) {
-        authenticatedUser = matched;
-        userToken = `arka-token-${matched.id}-${Date.now()}`;
-      } else {
-        return {
-          ok: false,
-          error: isFounder
-            ? 'Incorrect password. (Founder password is: admin1234 or 1234)'
-            : 'Incorrect password. Please enter the password set for your account (or standard: 1234 / 123456).'
-        };
+    // 4. Fallback: Direct core role auth (for standard defaults)
+    if (!authenticatedUser && !matched) {
+      const directAuth = authenticateDemoUser(cleanEmail, cleanPassword);
+      if (directAuth) {
+        const canonical = initialPeople.find(p => p.id === directAuth.id) ||
+                          MIGRATED_PEOPLE.find(p => p.id === directAuth.id) ||
+                          directory.find(p => p.id === directAuth.id);
+        authenticatedUser = canonical
+          ? { ...canonical, role: directAuth.role, name: directAuth.name }
+          : ({
+              id: directAuth.id,
+              name: directAuth.name,
+              email: cleanEmail,
+              role: directAuth.role,
+              title: directAuth.role === 'Founder' ? 'Founder / CEO' : 'Head of People & HR Operations',
+              managerId: null,
+              presence: 'Online',
+              sessionMinutes: 0,
+              taskMinutes: 0,
+            } as Person);
+        userToken = `arka-token-${authenticatedUser.id}-${Date.now()}`;
       }
     }
 
     // 5. Fallback: Hostinger direct login endpoint
-    if (!authenticatedUser) {
+    if (!authenticatedUser && !matched) {
       try {
         const hostingerUrl = typeof window !== 'undefined'
           ? (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
@@ -9942,7 +9981,19 @@ function AppRouter() {
         console.warn('Hostinger login fetch notice:', e);
       }
     }
-  }
+
+    if (!authenticatedUser && matched) {
+      const isFounder = matched.role === 'Founder';
+      const hasCustomPass = Boolean(matched.password && !['1234', '123456', 'admin1234'].includes(matched.password.trim()));
+      return {
+        ok: false,
+        error: hasCustomPass
+          ? 'Incorrect password. Please enter the custom password set for your account (or ask a Founder/HR to reset it in People).'
+          : isFounder
+            ? 'Incorrect password. Please enter your Founder password (default: admin1234 or 1234).'
+            : 'Incorrect password. Please enter your account password (default: 1234 or 123456).'
+      };
+    }
 
     if (!authenticatedUser) {
       return {

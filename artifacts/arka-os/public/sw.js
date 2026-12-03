@@ -1,4 +1,4 @@
-const CACHE_NAME = 'arka-os-v3';
+const CACHE_NAME = 'arka-os-v4';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

@@ -1,5 +1,6 @@
-// Hostinger Multi-Device Real-Time Synchronization Service
+// Hostinger Multi-Device Synchronization Service (Deduplicated, Cached, Backoff-Protected)
 import type { Presence, SessionRecord } from '../App';
+import { managedFetch, invalidateRequestCache } from './requestManager';
 
 function getSyncApiUrl(action: string): string {
   if (typeof window !== 'undefined') {
@@ -11,6 +12,33 @@ function getSyncApiUrl(action: string): string {
   return `https://hub.arkadigitalmedia.com/api/sync.php?action=${action}`;
 }
 
+function getAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    if (typeof window !== 'undefined') {
+      const token = localStorage.getItem('arka_token') || sessionStorage.getItem('arka_token');
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+    }
+  } catch {}
+  return headers;
+}
+
+// Throttle repeated identical heartbeats to Hostinger (min 90s between writes per user+status)
+let lastHostingerHeartbeat: { key: string; ts: number } | null = null;
+
+async function postSync(action: string, payload: Record<string, any>, caller: string): Promise<void> {
+  const url = getSyncApiUrl(action);
+  invalidateRequestCache('sync.php');
+  await managedFetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: payload,
+    caller,
+    timeoutMs: 8000,
+    maxRetries: 0
+  });
+}
+
 export async function syncPresenceToHostinger(
   userId: string,
   presence: Presence,
@@ -19,14 +47,8 @@ export async function syncPresenceToHostinger(
   name?: string | null,
   role?: string | null
 ): Promise<void> {
-  try {
-    const url = getSyncApiUrl('presence');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, presence, loginAt, logoutAt, name, role })
-    });
-  } catch {}
+  lastHostingerHeartbeat = { key: `${userId}:${presence}`, ts: Date.now() };
+  await postSync('presence', { userId, presence, loginAt, logoutAt, name, role }, 'hostinger:presence');
 }
 
 export async function sendHeartbeatToHostinger(
@@ -35,216 +57,86 @@ export async function sendHeartbeatToHostinger(
   name?: string,
   role?: string
 ): Promise<void> {
-  try {
-    const url = getSyncApiUrl('heartbeat');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, presence, name, role })
-    });
-  } catch {}
+  const key = `${userId}:${presence}`;
+  const now = Date.now();
+  if (lastHostingerHeartbeat && lastHostingerHeartbeat.key === key && now - lastHostingerHeartbeat.ts < 90_000) {
+    return;
+  }
+  lastHostingerHeartbeat = { key, ts: now };
+  await postSync('heartbeat', { userId, presence, name, role }, 'hostinger:heartbeat');
 }
 
 export async function syncSessionToHostinger(session: SessionRecord): Promise<void> {
-  try {
-    const url = getSyncApiUrl('session');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session })
-    });
-  } catch {}
+  await postSync('session', { session }, 'hostinger:session');
 }
 
 // User Sync
 export async function syncUserToHostinger(user: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('addUser');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user })
-    });
-  } catch (e) {
-    console.warn('Hostinger syncUser warning:', e);
-  }
+  await postSync('addUser', { user }, 'hostinger:addUser');
 }
 
 export async function syncDeleteUserFromHostinger(userId: string): Promise<void> {
-  try {
-    const url = getSyncApiUrl('deleteUser');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId })
-    });
-  } catch (e) {
-    console.warn('Hostinger deleteUser warning:', e);
-  }
+  await postSync('deleteUser', { userId }, 'hostinger:deleteUser');
 }
 
 // Task Sync
 export async function syncTaskToHostinger(task: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('addTask');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ task })
-    });
-  } catch (e) {
-    console.warn('Hostinger syncTask warning:', e);
-  }
+  await postSync('addTask', { task }, 'hostinger:addTask');
 }
 
 export async function syncUpdateTaskToHostinger(taskId: string, patch: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('updateTask');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId, patch })
-    });
-  } catch (e) {
-    console.warn('Hostinger updateTask warning:', e);
-  }
+  await postSync('updateTask', { taskId, patch }, 'hostinger:updateTask');
 }
 
 export async function syncDeleteTaskFromHostinger(taskId: string): Promise<void> {
-  try {
-    const url = getSyncApiUrl('deleteTask');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId })
-    });
-  } catch (e) {
-    console.warn('Hostinger deleteTask warning:', e);
-  }
+  await postSync('deleteTask', { taskId }, 'hostinger:deleteTask');
 }
 
 // Work Sync
 export async function syncWorkToHostinger(work: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('addWork');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ work })
-    });
-  } catch (e) {
-    console.warn('Hostinger syncWork warning:', e);
-  }
+  await postSync('addWork', { work }, 'hostinger:addWork');
 }
 
 export async function syncUpdateWorkToHostinger(workId: string, patch: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('updateWork');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workId, patch })
-    });
-  } catch (e) {
-    console.warn('Hostinger updateWork warning:', e);
-  }
+  await postSync('updateWork', { workId, patch }, 'hostinger:updateWork');
 }
 
 export async function syncDeleteWorkFromHostinger(workId: string): Promise<void> {
-  try {
-    const url = getSyncApiUrl('deleteWork');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workId })
-    });
-  } catch (e) {
-    console.warn('Hostinger deleteWork warning:', e);
-  }
+  await postSync('deleteWork', { workId }, 'hostinger:deleteWork');
 }
 
-// Calendar & Shoots Sync
-export async function syncCalendarItemToHostinger(item: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('addCalendar');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ item })
-    });
-  } catch (e) {
-    console.warn('Hostinger syncCalendar warning:', e);
-  }
+// Calendar Sync
+export async function syncCalendarToHostinger(item: any): Promise<void> {
+  await postSync('addCalendar', { item }, 'hostinger:addCalendar');
 }
 
-export async function syncDeleteCalendarItemFromHostinger(id: string): Promise<void> {
-  try {
-    const url = getSyncApiUrl('deleteCalendar');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id })
-    });
-  } catch (e) {
-    console.warn('Hostinger deleteCalendar warning:', e);
-  }
+export async function syncUpdateCalendarToHostinger(id: string, patch: any): Promise<void> {
+  await postSync('updateCalendar', { id, patch }, 'hostinger:updateCalendar');
 }
 
-// Leaves & Shift Flex Sync
+export async function syncDeleteCalendarFromHostinger(id: string): Promise<void> {
+  await postSync('deleteCalendar', { id }, 'hostinger:deleteCalendar');
+}
+
+// Leave Sync
 export async function syncLeaveToHostinger(leave: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('addLeave');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ leave })
-    });
-  } catch (e) {
-    console.warn('Hostinger syncLeave warning:', e);
-  }
+  await postSync('addLeave', { leave }, 'hostinger:addLeave');
 }
 
 export async function syncUpdateLeaveToHostinger(leaveId: string, patch: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('updateLeave');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ leaveId, patch })
-    });
-  } catch (e) {
-    console.warn('Hostinger updateLeave warning:', e);
-  }
+  await postSync('updateLeave', { leaveId, patch }, 'hostinger:updateLeave');
 }
 
 export async function syncDeleteLeaveFromHostinger(leaveId: string): Promise<void> {
-  try {
-    const url = getSyncApiUrl('deleteLeave');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ leaveId })
-    });
-  } catch (e) {
-    console.warn('Hostinger deleteLeave warning:', e);
-  }
+  await postSync('deleteLeave', { leaveId }, 'hostinger:deleteLeave');
 }
 
 // Leave Balances & Quotas Sync
 export async function syncLeaveBalanceToHostinger(balance: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('updateLeaveBalance');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ balance })
-    });
-  } catch (e) {
-    console.warn('Hostinger syncLeaveBalance warning:', e);
-  }
+  await postSync('updateLeaveBalance', { balance }, 'hostinger:leaveBalance');
 }
 
-export async function fetchLiveSyncFromHostinger(): Promise<{
+export interface HostingerSyncPayload {
   users: Record<string, any>;
   sessions: SessionRecord[];
   tasks?: any[];
@@ -253,38 +145,36 @@ export async function fetchLiveSyncFromHostinger(): Promise<{
   leaves?: any[];
   leave_balances?: Record<string, any>;
   leads?: any[];
-} | null> {
-  try {
-    const url = `${getSyncApiUrl('get')}&_t=${Date.now()}`;
-    const res = await fetch(url, { cache: 'no-store' });
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.ok) {
-        return data;
-      }
-    }
-  } catch {}
+}
+
+export async function fetchLiveSyncFromHostinger(options?: {
+  force?: boolean;
+  caller?: string;
+  signal?: AbortSignal;
+}): Promise<HostingerSyncPayload | null> {
+  const url = getSyncApiUrl('get');
+  if (options?.force) {
+    invalidateRequestCache('sync.php');
+  }
+  const res = await managedFetch<any>(url, {
+    method: 'GET',
+    headers: getAuthHeaders(),
+    ttlMs: options?.force ? 0 : 45_000, // 45s shared cache prevents duplicate module fetches
+    timeoutMs: 8000,
+    maxRetries: 1,
+    caller: options?.caller || 'hostinger:syncGet',
+    signal: options?.signal
+  });
+  if (res.ok && res.data?.ok) {
+    return res.data as HostingerSyncPayload;
+  }
   return null;
 }
 
 export async function syncLeadToHostinger(lead: any): Promise<void> {
-  try {
-    const url = getSyncApiUrl('addLead');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lead })
-    });
-  } catch {}
+  await postSync('addLead', { lead }, 'hostinger:addLead');
 }
 
 export async function syncDeleteLeadFromHostinger(leadId: string): Promise<void> {
-  try {
-    const url = getSyncApiUrl('deleteLead');
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: leadId })
-    });
-  } catch {}
+  await postSync('deleteLead', { id: leadId }, 'hostinger:deleteLead');
 }

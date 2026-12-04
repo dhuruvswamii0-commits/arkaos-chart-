@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { Toaster } from '@/components/ui/toaster';
@@ -11,10 +11,14 @@ import {
   MessageSquare, Plus, RotateCw, Search, Settings2, Shield, ShieldAlert, Sparkles, Timer, Trash2, TrendingUp, UserPlus, UserRound, Users, Utensils, Video, X, Zap
 } from 'lucide-react';
 import { Link, Router as WouterRouter, useLocation } from 'wouter';
-import { ChatWidget } from './components/ChatWidget';
-import { DocumentHub } from './components/DocumentHub';
 import { EmployeeLoginTracker } from './components/EmployeeLoginTracker';
-import { NativeSalesCrmHub } from './components/IntegratedHubs';
+import { managedFetch, invalidateRequestCache, registerSingletonPoller } from './services/requestManager';
+
+// Code-split heavy optional modules so Login & Dashboard load fast without downloading xlsx / socket.io eagerly
+const ChatWidget = lazy(() => import('./components/ChatWidget').then((m) => ({ default: m.ChatWidget })));
+const DocumentHub = lazy(() => import('./components/DocumentHub').then((m) => ({ default: m.DocumentHub })));
+const NativeSalesCrmHub = lazy(() => import('./components/IntegratedHubs').then((m) => ({ default: m.NativeSalesCrmHub })));
+const PerformanceDiagnosticsModal = lazy(() => import('./components/PerformanceDiagnosticsModal'));
 import { 
   syncPresenceToHostinger, 
   sendHeartbeatToHostinger, 
@@ -29,7 +33,10 @@ import {
   syncLeaveToHostinger,
   syncUpdateLeaveToHostinger,
   syncDeleteLeaveFromHostinger,
-  syncLeaveBalanceToHostinger
+  syncLeaveBalanceToHostinger,
+  syncUserToHostinger,
+  syncDeleteUserFromHostinger,
+  syncCalendarToHostinger as syncCalendarItemToHostinger
 } from './services/hostingerSync';
 import { 
   MIGRATED_PEOPLE, 
@@ -48,15 +55,28 @@ import {
   syncWorkToFirestore,
   syncLeaveToFirestore,
   deleteLeaveFromFirestore,
+  deleteTaskFromFirestore,
+  syncUserToFirestore,
+  deleteUserFromFirestore,
   fetchUsersFromFirestore,
   subscribeToUsersFromFirestore, 
   subscribeToSessionsFromFirestore, 
   subscribeToLeavesFromFirestore, 
   subscribeToTasksFromFirestore, 
-  subscribeToWorkFromFirestore 
+  subscribeToWorkFromFirestore,
+  batchWriteToFirestore
 } from './services/firebase';
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 60_000,
+      gcTime: 5 * 60_000,
+      refetchOnWindowFocus: false,
+      retry: 1,
+    },
+  },
+});
 const TODAY = new Date().toISOString().slice(0, 10);
 const LOGO_SRC = `${import.meta.env.BASE_URL}assets/arkamedia-logo.png`;
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? (
@@ -95,218 +115,173 @@ function handleAuthFailure(status: number, data: any) {
   }
 }
 
-async function apiGet<T>(path: string): Promise<T> {
+async function apiGet<T>(path: string, ttlMs = 30_000): Promise<T> {
   const token = getStoredToken();
-  try {
-    const response = await fetch(`${API_BASE}${path}`, {
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      }
-    });
-    if (!response.ok) {
-      return { items: [] } as unknown as T;
-    }
-    const text = await response.text();
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      return { items: [] } as unknown as T;
-    }
-  } catch {
+  const res = await managedFetch<T>(`${API_BASE}${path}`, {
+    method: 'GET',
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    ttlMs,
+    timeoutMs: 8000,
+    maxRetries: 1,
+    caller: `apiGet:${path}`
+  });
+  if (res.status === 401) handleAuthFailure(res.status, res.data);
+  if (!res.ok || !res.data) {
     return { items: [] } as unknown as T;
   }
+  return res.data;
 }
 
 async function apiPost<T>(path: string, body: any): Promise<T> {
   const token = getStoredToken();
-  try {
-    const response = await fetch(`${API_BASE}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      },
-      body: JSON.stringify(body)
-    });
-    const text = await response.text();
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      return { ok: true } as unknown as T;
-    }
-  } catch {
-    return { ok: true } as unknown as T;
-  }
+  invalidateRequestCache(path.split('/')[1] || '');
+  const res = await managedFetch<T>(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body,
+    timeoutMs: 8000,
+    maxRetries: 0,
+    caller: `apiPost:${path}`
+  });
+  if (res.status === 401) handleAuthFailure(res.status, res.data);
+  return (res.data ?? ({ ok: res.ok } as unknown as T));
 }
 
 async function apiPatch<T>(path: string, body: any): Promise<T> {
   const token = getStoredToken();
-  try {
-    const response = await fetch(`${API_BASE}${path}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      },
-      body: JSON.stringify(body)
-    });
-    const text = await response.text();
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      return { ok: true } as unknown as T;
-    }
-  } catch {
-    return { ok: true } as unknown as T;
-  }
+  invalidateRequestCache(path.split('/')[1] || '');
+  const res = await managedFetch<T>(`${API_BASE}${path}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body,
+    timeoutMs: 8000,
+    maxRetries: 0,
+    caller: `apiPatch:${path}`
+  });
+  if (res.status === 401) handleAuthFailure(res.status, res.data);
+  return (res.data ?? ({ ok: res.ok } as unknown as T));
 }
 
 async function apiDelete<T>(path: string): Promise<T> {
   const token = getStoredToken();
-  try {
-    const response = await fetch(`${API_BASE}${path}`, {
-      method: 'DELETE',
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      }
-    });
-    const text = await response.text();
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      return { ok: true } as unknown as T;
-    }
-  } catch {
-    return { ok: true } as unknown as T;
-  }
+  invalidateRequestCache(path.split('/')[1] || '');
+  const res = await managedFetch<T>(`${API_BASE}${path}`, {
+    method: 'DELETE',
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    timeoutMs: 8000,
+    maxRetries: 0,
+    caller: `apiDelete:${path}`
+  });
+  if (res.status === 401) handleAuthFailure(res.status, res.data);
+  return (res.data ?? ({ ok: res.ok } as unknown as T));
 }
 
+// Single-request hydration using cached Hostinger sync payload (replaces 10 parallel GETs!)
 async function hydrateFromApi(
   setPeople: React.Dispatch<React.SetStateAction<Person[]>>, 
   setWork: React.Dispatch<React.SetStateAction<WorkItem[]>>, 
   setTasks: React.Dispatch<React.SetStateAction<WorkTask[]>>,
-  setActivities: React.Dispatch<React.SetStateAction<Activity[]>>,
-  setComments: React.Dispatch<React.SetStateAction<Comment[]>>,
-  setReports: React.Dispatch<React.SetStateAction<ManagerReport[]>>,
+  _setActivities: React.Dispatch<React.SetStateAction<Activity[]>>,
+  _setComments: React.Dispatch<React.SetStateAction<Comment[]>>,
+  _setReports: React.Dispatch<React.SetStateAction<ManagerReport[]>>,
   setLeaves: React.Dispatch<React.SetStateAction<LeaveRequest[]>>,
   setSessions?: React.Dispatch<React.SetStateAction<SessionRecord[]>>,
-  setBreakLogs?: React.Dispatch<React.SetStateAction<BreakLog[]>>,
-  setLeaveBalances?: React.Dispatch<React.SetStateAction<Record<string, EmployeeLeaveBalance>>>
+  _setBreakLogs?: React.Dispatch<React.SetStateAction<BreakLog[]>>,
+  setLeaveBalances?: React.Dispatch<React.SetStateAction<Record<string, EmployeeLeaveBalance>>>,
+  force = false
 ) {
   try {
-    const [peoplePayload, workPayload, taskPayload, actPayload, commentPayload, reportPayload, leavePayload, sessionPayload, breakLogPayload] = await Promise.all([
-      apiGet<{ items: Person[] }>('/people').catch(() => ({ items: [] as Person[] })),
-      apiGet<{ items: WorkItem[] }>('/work').catch(() => ({ items: [] as WorkItem[] })),
-      apiGet<{ items: WorkTask[] }>('/tasks').catch(() => ({ items: [] as WorkTask[] })),
-      apiGet<{ items: Activity[] }>('/activities').catch(() => ({ items: [] as Activity[] })),
-      apiGet<{ items: Comment[] }>('/comments').catch(() => ({ items: [] as Comment[] })),
-      apiGet<{ items: ManagerReport[] }>('/reports').catch(() => ({ items: [] as ManagerReport[] })),
-      apiGet<{ items: LeaveRequest[] }>('/leaves').catch(() => ({ items: [] as LeaveRequest[] })),
-      apiGet<{ items: SessionRecord[] }>('/sessions').catch(() => ({ items: [] as SessionRecord[] })),
-      apiGet<{ items: BreakLog[] }>('/break-logs').catch(() => ({ items: [] as BreakLog[] })),
-    ]);
+    const remote = await fetchLiveSyncFromHostinger({ force, caller: 'hydrateFromApi' });
+    if (!remote) return;
 
-    if (Array.isArray(peoplePayload.items) && peoplePayload.items.length > 0) {
+    if (remote.users && typeof remote.users === 'object') {
+      const currentDeletedIds = getDeletedEmployeeIds();
       setPeople((prev) => {
         const map = new Map<string, Person>();
         initialPeople.forEach((p) => map.set(p.id, p as Person));
         MIGRATED_PEOPLE.forEach((p) => map.set(p.id, p as Person));
+        getStoredCustomEmployees().forEach((c) => map.set(c.id, c));
         prev.forEach((p) => map.set(p.id, p));
-        peoplePayload.items.forEach((remotePerson) => {
-          if (!remotePerson || !remotePerson.id) return;
+        Object.values(remote.users).forEach((remotePerson: any) => {
+          if (!remotePerson || !remotePerson.id || currentDeletedIds.includes(remotePerson.id)) return;
           const local = map.get(remotePerson.id);
           if (local) {
-            const hasLocalLivePres = local.presence && local.presence !== 'Offline';
             const isCorruptedName = !remotePerson.name || remotePerson.name.startsWith('person-') || remotePerson.name.startsWith('usr_');
             const isDowngradedRole = (local.role === 'Founder' || local.role === 'HR Manager' || local.role === 'Manager') && (remotePerson.role === 'Team member' || (remotePerson.role as any) === 'User');
-            const safeName = isCorruptedName ? local.name : remotePerson.name;
-            const safeRole = isDowngradedRole ? local.role : (remotePerson.role || local.role);
-            const safeTitle = (!remotePerson.title || remotePerson.title === 'Team member') && local.title ? local.title : (remotePerson.title || local.title);
-
             map.set(remotePerson.id, {
               ...local,
               ...remotePerson,
-              name: safeName,
-              role: safeRole,
-              title: safeTitle,
-              presence: hasLocalLivePres ? local.presence : (remotePerson.presence || local.presence),
-              loginAt: local.loginAt || remotePerson.loginAt,
-              logoutAt: hasLocalLivePres ? null : (local.logoutAt !== undefined ? local.logoutAt : remotePerson.logoutAt),
+              name: isCorruptedName ? local.name : remotePerson.name,
+              role: isDowngradedRole ? local.role : (remotePerson.role || local.role),
+              title: (!remotePerson.title || remotePerson.title === 'Team member') && local.title ? local.title : (remotePerson.title || local.title),
+              password: remotePerson.password || local.password,
+              presence: (remotePerson.presence || local.presence || 'Offline') as Presence,
+              loginAt: remotePerson.loginAt || local.loginAt,
+              logoutAt: remotePerson.presence && remotePerson.presence !== 'Offline' ? null : (remotePerson.logoutAt !== undefined ? remotePerson.logoutAt : local.logoutAt),
               lastActiveAt: remotePerson.lastActiveAt || local.lastActiveAt,
             });
           } else if (remotePerson.name && remotePerson.role && !remotePerson.name.startsWith('person-') && !remotePerson.name.startsWith('usr_')) {
-            map.set(remotePerson.id, remotePerson);
+            map.set(remotePerson.id, remotePerson as Person);
           }
         });
-        return Array.from(map.values());
+        return deduplicatePeopleList(Array.from(map.values()));
       });
     }
 
     const currentDeletedWorkIds = getDeletedWorkIds();
-    if (Array.isArray(workPayload.items) && workPayload.items.length > 0) {
+    if (Array.isArray(remote.work) && remote.work.length > 0) {
       setWork((prev) => {
         const map = new Map<string, WorkItem>();
         MIGRATED_WORK.filter((w) => !currentDeletedWorkIds.includes(w.id)).forEach((w) => map.set(w.id, w));
         prev.filter((w) => !currentDeletedWorkIds.includes(w.id)).forEach((w) => map.set(w.id, w));
-        workPayload.items.filter((w) => !currentDeletedWorkIds.includes(w.id)).forEach((w) => map.set(w.id, w));
-        return Array.from(map.values());
-      });
-    }
-    const currentDeletedTaskIds = getDeletedTaskIds();
-    if (Array.isArray(taskPayload.items) && taskPayload.items.length > 0) {
-      setTasks((prev) => {
-        const map = new Map<string, WorkTask>();
-        MIGRATED_TASKS.filter((t) => !currentDeletedTaskIds.includes(t.id)).forEach((t) => map.set(t.id, t));
-        prev.filter((t) => !currentDeletedTaskIds.includes(t.id)).forEach((t) => map.set(t.id, t));
-        taskPayload.items.filter((t) => !currentDeletedTaskIds.includes(t.id)).forEach((t) => map.set(t.id, t));
-        return Array.from(map.values());
-      });
-    }
-    if (Array.isArray(actPayload.items) && actPayload.items.length > 0) setActivities(actPayload.items);
-    if (Array.isArray(commentPayload.items) && commentPayload.items.length > 0) setComments(commentPayload.items);
-    if (Array.isArray(reportPayload.items) && reportPayload.items.length > 0) setReports(reportPayload.items);
-    const currentDeletedLeaveIds = getDeletedLeaveIds();
-    if (Array.isArray(leavePayload.items) && leavePayload.items.length > 0) {
-      setLeaves((prev) => {
-        const map = new Map<string, LeaveRequest>();
-        MIGRATED_LEAVES.filter((l) => !currentDeletedLeaveIds.includes(l.id)).forEach((l) => map.set(l.id, l));
-        prev.filter((l) => !currentDeletedLeaveIds.includes(l.id)).forEach((l) => map.set(l.id, l));
-        leavePayload.items.filter((l) => !currentDeletedLeaveIds.includes(l.id)).forEach((l) => map.set(l.id, l));
+        remote.work!.filter((w: WorkItem) => w && w.id && !currentDeletedWorkIds.includes(w.id)).forEach((w: WorkItem) => map.set(w.id, w));
         return Array.from(map.values());
       });
     }
 
-    if (setLeaveBalances) {
-      apiGet<{ items: EmployeeLeaveBalance[] }>('/leave-balances').then((res) => {
-        if (res && Array.isArray(res.items) && res.items.length > 0) {
-          setLeaveBalances((prev) => {
-            const next = { ...prev };
-            res.items.forEach((b) => {
-              if (b && b.userId) next[b.userId] = { ...(next[b.userId] || {}), ...b };
-            });
-            return next;
-          });
-        }
-      }).catch(() => {});
-    }
-    if (setSessions && Array.isArray(sessionPayload.items) && sessionPayload.items.length > 0) {
-      setSessions((prev) => {
-        const map = new Map<string, SessionRecord>();
-        prev.forEach(s => map.set(s.id, s));
-        sessionPayload.items.forEach(s => map.set(s.id, s));
+    const currentDeletedTaskIds = getDeletedTaskIds();
+    if (Array.isArray(remote.tasks) && remote.tasks.length > 0) {
+      setTasks((prev) => {
+        const map = new Map<string, WorkTask>();
+        MIGRATED_TASKS.filter((t) => !currentDeletedTaskIds.includes(t.id)).forEach((t) => map.set(t.id, t));
+        prev.filter((t) => !currentDeletedTaskIds.includes(t.id)).forEach((t) => map.set(t.id, t));
+        remote.tasks!.filter((t: WorkTask) => t && t.id && !currentDeletedTaskIds.includes(t.id)).forEach((t: WorkTask) => map.set(t.id, t));
         return Array.from(map.values());
       });
     }
-    if (setBreakLogs && Array.isArray(breakLogPayload.items) && breakLogPayload.items.length > 0) {
-      setBreakLogs((prev) => {
-        const map = new Map<string, BreakLog>();
-        prev.forEach(b => map.set(b.id, b));
-        breakLogPayload.items.forEach(b => map.set(b.id, b));
+
+    const currentDeletedLeaveIds = getDeletedLeaveIds();
+    if (Array.isArray(remote.leaves) && remote.leaves.length > 0) {
+      setLeaves((prev) => {
+        const map = new Map<string, LeaveRequest>();
+        MIGRATED_LEAVES.filter((l) => !currentDeletedLeaveIds.includes(l.id)).forEach((l) => map.set(l.id, l));
+        prev.filter((l) => !currentDeletedLeaveIds.includes(l.id)).forEach((l) => map.set(l.id, l));
+        remote.leaves!.filter((l: LeaveRequest) => l && l.id && !currentDeletedLeaveIds.includes(l.id)).forEach((l: LeaveRequest) => map.set(l.id, l));
+        return Array.from(map.values());
+      });
+    }
+
+    if (setLeaveBalances && remote.leave_balances && typeof remote.leave_balances === 'object') {
+      setLeaveBalances((prev) => ({ ...prev, ...remote.leave_balances }));
+    }
+
+    if (setSessions && Array.isArray(remote.sessions) && remote.sessions.length > 0) {
+      setSessions((prev) => {
+        const map = new Map<string, SessionRecord>();
+        MIGRATED_SESSIONS.forEach((s) => map.set(s.id, s));
+        prev.forEach((s) => map.set(s.id, s));
+        remote.sessions.forEach((s) => map.set(s.id, s));
         return Array.from(map.values());
       });
     }
   } catch {
-    // Keep existing mock in-memory UI data if API unreachable
+    // Keep existing in-memory UI state if backend is unreachable
   }
 }
 
@@ -323,7 +298,7 @@ export type BreakLog = {
 export type Role = 'Founder' | 'Manager' | 'Team member' | 'HR Manager';
 export type Stage = 'Planning' | 'Assigned' | 'In Progress' | 'Review' | 'Revision' | 'Approved' | 'Completed' | 'Blocked';
 export type Priority = 'Low' | 'Medium' | 'High' | 'Urgent';
-export type WorkType = 'Website' | 'SEO' | 'Graphic Design' | 'Internal' | 'Other';
+export type WorkType = 'Website' | 'SEO' | 'Graphic Design' | 'Internal' | 'Operations' | 'Other';
 export type Presence = 'Online' | 'Break' | 'Lunch' | 'Idle' | 'Offline';
 
 export type Person = {
@@ -905,6 +880,7 @@ const FALLBACK_PERSON: Person = {
   title: 'Team Member',
   email: '',
   presence: 'Offline',
+  lastActiveAt: '',
   managerId: null,
   sessionMinutes: 0,
   taskMinutes: 0
@@ -2277,7 +2253,11 @@ function Shell({
       </header>
       <div className="mx-auto max-w-[1500px] p-5 md:p-8">{children}</div>
     </main>
-    {allPeople && <ChatWidget currentUser={actor} allPeople={allPeople} />}
+    {allPeople && (
+      <Suspense fallback={null}>
+        <ChatWidget currentUser={actor} allPeople={allPeople} />
+      </Suspense>
+    )}
   </div>;
 }
 
@@ -3092,9 +3072,11 @@ function TeamPage({
 function WorkDetail({ actor, item, tasks, activities, comments, onBack, onOpen, onUpdateTask, onAddTask, onComment, onStartTimer, onDeleteTask, onDeleteWork }: { actor: Person; item: WorkItem; tasks: WorkTask[]; activities: Activity[]; comments: Comment[]; onBack: () => void; onOpen: (id: string) => void; onUpdateTask: (taskId: string, patch: Partial<WorkTask>, message: string) => void; onAddTask: (task: Omit<WorkTask, 'id' | 'stage' | 'progress' | 'timeMinutes'>) => void; onComment: (message: string) => void; onStartTimer: (taskId: string) => void; onDeleteTask?: (taskId: string) => void; onDeleteWork?: (workId: string) => void }) {
   const [comment, setComment] = useState('');
   const [taskOpen, setTaskOpen] = useState(false);
-  const relatedTasks = tasks.filter((task) => task.workId === item.id && (actor.role !== 'Team member' || task.assigneeId === actor.id));
+  const [activityLimit, setActivityLimit] = useState(25);
+  const relatedTasks = useMemo(() => tasks.filter((task) => task.workId === item.id && (actor.role !== 'Team member' || task.assigneeId === actor.id)), [tasks, item.id, actor.role, actor.id]);
+  const workActivities = useMemo(() => activities.filter((entry) => entry.workId === item.id), [activities, item.id]);
   const canManage = actor.role === 'Founder' || actor.role === 'Manager' || item.directAssigneeId === actor.id || item.managerId === actor.id || item.founderId === actor.id || actor.role === 'HR Manager' || !actor.managerId || actor.role === 'Team member';
-  return <><div className="mb-5 flex items-center justify-between"><button onClick={onBack} className="inline-flex items-center gap-2 text-sm font-semibold text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"><ArrowLeft className="size-4" />Back</button>{actor.role === 'Founder' && onDeleteWork && <button type="button" onClick={() => { if (window.confirm(`Are you sure you want to permanently delete "${item.title}" and all its tasks?`)) onDeleteWork(item.id); }} className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100 hover:border-red-300 transition"><Trash2 className="size-3.5" />Delete Work Initiative</button>}</div><SectionTitle eyebrow="Work detail" title={item.title} description={item.description || undefined} action={<Badge className={stageTone[item.stage]}>{item.stage}</Badge>} /><div className="grid gap-6 xl:grid-cols-[1.4fr_0.6fr]"><div className="space-y-6"><Card><div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-4"><Info label="Client" value={item.client || 'Internal'} /><Info label="Work type" value={item.workType} /><Info label="Deadline" value={formatDate(item.dueDate)} valueClass={isOverdue(item.dueDate) ? 'text-red-700' : ''} /><Info label="Manager" value={item.managerId ? person(item.managerId).name : item.directAssigneeId ? `Direct · ${person(item.directAssigneeId).name}` : 'Unassigned'} /></div><div className="border-t border-[hsl(var(--border))] px-5 py-4"><div className="mb-2 flex justify-between text-xs font-bold"><span>Overall progress</span><span>{item.progress}%</span></div><div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-[#f8c329]" style={{ width: `${item.progress}%` }} /></div></div></Card><Card><div className="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4"><div><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Work hierarchy</div><h2 className="mt-1 text-lg font-black">Tasks and execution</h2></div>{canManage && <Button onClick={() => setTaskOpen(true)}><Plus className="size-4" />{actor.role === 'Team member' ? 'Add my task' : 'Assign task'}</Button>}</div><div>{relatedTasks.map((task) => <TaskRow key={task.id} actor={actor} task={task} parentWork={item} onOpen={() => onOpen(item.id)} onUpdate={onUpdateTask} onStartTimer={onStartTimer} onDelete={onDeleteTask} />)}{relatedTasks.length === 0 && <p className="p-8 text-center text-sm text-[hsl(var(--muted-foreground))]">No tasks assigned to you for this work item.</p>}</div></Card><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Conversation</div><h2 className="mt-1 text-lg font-black">Comments</h2></div><div className="divide-y divide-[hsl(var(--border))]">{comments.filter((entry) => entry.workId === item.id).map((entry) => <div key={entry.id} className="px-5 py-4"><div className="text-sm font-bold">{person(entry.authorId).name} <span className="ml-2 text-xs font-normal text-[hsl(var(--muted-foreground))]">{entry.createdAt}</span></div><p className="mt-1 text-sm leading-6 text-[hsl(var(--muted-foreground))]">{entry.message}</p></div>)}<form onSubmit={(event) => { event.preventDefault(); if (comment.trim()) { onComment(comment.trim()); setComment(''); } }} className="flex gap-2 p-5"><input value={comment} onChange={(event) => setComment(event.target.value)} placeholder="Add an operational comment..." className="min-w-0 flex-1 rounded-lg border border-[hsl(var(--input))] bg-[#fafaf8] px-3 py-2.5 text-sm outline-none" /><Button type="submit" disabled={!comment.trim()}>Comment</Button></form></div></Card></div><div className="space-y-6"><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Activity</div><h2 className="mt-1 text-lg font-black">History</h2></div><div className="p-5 space-y-4">{activities.filter((entry) => entry.workId === item.id).map((entry) => <div key={entry.id} className="flex gap-3"><div className={`mt-1 size-2 rounded-full ${entry.tone === 'warning' ? 'bg-red-500' : entry.tone === 'success' ? 'bg-emerald-500' : 'bg-[#f8c329]'}`} /><div><div className="text-sm"><span className="font-bold">{person(entry.actorId).name}</span> {entry.message}</div><div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{entry.createdAt}</div></div></div>)}</div></Card><Card className="p-5"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Responsibility chain</div><div className="mt-4 space-y-3 text-sm"><Chain label="Founder" value={person(item.founderId).name} /><Chain label="Manager" value={item.managerId ? person(item.managerId).name : 'Direct assignment'} /><Chain label="Team tasks" value={actor.role === 'Team member' ? `${relatedTasks.length} assigned to you` : `${relatedTasks.length} assigned`} /><Chain label="Time logged" value={hours(relatedTasks.reduce((sum, task) => sum + task.timeMinutes, 0))} /></div></Card></div></div>{taskOpen && <CreateTaskModal currentUser={actor} workId={item.id} onClose={() => setTaskOpen(false)} onCreate={(task) => { onAddTask(task); setTaskOpen(false); }} />}</>;
+  return <><div className="mb-5 flex items-center justify-between"><button onClick={onBack} className="inline-flex items-center gap-2 text-sm font-semibold text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"><ArrowLeft className="size-4" />Back</button>{actor.role === 'Founder' && onDeleteWork && <button type="button" onClick={() => { if (window.confirm(`Are you sure you want to permanently delete "${item.title}" and all its tasks?`)) onDeleteWork(item.id); }} className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100 hover:border-red-300 transition"><Trash2 className="size-3.5" />Delete Work Initiative</button>}</div><SectionTitle eyebrow="Work detail" title={item.title} description={item.description || undefined} action={<Badge className={stageTone[item.stage]}>{item.stage}</Badge>} /><div className="grid gap-6 xl:grid-cols-[1.4fr_0.6fr]"><div className="space-y-6"><Card><div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-4"><Info label="Client" value={item.client || 'Internal'} /><Info label="Work type" value={item.workType} /><Info label="Deadline" value={formatDate(item.dueDate)} valueClass={isOverdue(item.dueDate) ? 'text-red-700' : ''} /><Info label="Manager" value={item.managerId ? person(item.managerId).name : item.directAssigneeId ? `Direct · ${person(item.directAssigneeId).name}` : 'Unassigned'} /></div><div className="border-t border-[hsl(var(--border))] px-5 py-4"><div className="mb-2 flex justify-between text-xs font-bold"><span>Overall progress</span><span>{item.progress}%</span></div><div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-[#f8c329]" style={{ width: `${item.progress}%` }} /></div></div></Card><Card><div className="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4"><div><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Work hierarchy</div><h2 className="mt-1 text-lg font-black">Tasks and execution</h2></div>{canManage && <Button onClick={() => setTaskOpen(true)}><Plus className="size-4" />{actor.role === 'Team member' ? 'Add my task' : 'Assign task'}</Button>}</div><div>{relatedTasks.map((task) => <TaskRow key={task.id} actor={actor} task={task} parentWork={item} onOpen={() => onOpen(item.id)} onUpdate={onUpdateTask} onStartTimer={onStartTimer} onDelete={onDeleteTask} />)}{relatedTasks.length === 0 && <p className="p-8 text-center text-sm text-[hsl(var(--muted-foreground))]">No tasks assigned to you for this work item.</p>}</div></Card><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Conversation</div><h2 className="mt-1 text-lg font-black">Comments</h2></div><div className="divide-y divide-[hsl(var(--border))]">{comments.filter((entry) => entry.workId === item.id).map((entry) => <div key={entry.id} className="px-5 py-4"><div className="text-sm font-bold">{person(entry.authorId).name} <span className="ml-2 text-xs font-normal text-[hsl(var(--muted-foreground))]">{entry.createdAt}</span></div><p className="mt-1 text-sm leading-6 text-[hsl(var(--muted-foreground))]">{entry.message}</p></div>)}<form onSubmit={(event) => { event.preventDefault(); if (comment.trim()) { onComment(comment.trim()); setComment(''); } }} className="flex gap-2 p-5"><input value={comment} onChange={(event) => setComment(event.target.value)} placeholder="Add an operational comment..." className="min-w-0 flex-1 rounded-lg border border-[hsl(var(--input))] bg-[#fafaf8] px-3 py-2.5 text-sm outline-none" /><Button type="submit" disabled={!comment.trim()}>Comment</Button></form></div></Card></div><div className="space-y-6"><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Activity</div><h2 className="mt-1 text-lg font-black">History ({workActivities.length})</h2></div><div className="p-5 space-y-4">{workActivities.slice(0, activityLimit).map((entry) => <div key={entry.id} className="flex gap-3"><div className={`mt-1 size-2 rounded-full ${entry.tone === 'warning' ? 'bg-red-500' : entry.tone === 'success' ? 'bg-emerald-500' : 'bg-[#f8c329]'}`} /><div><div className="text-sm"><span className="font-bold">{person(entry.actorId).name}</span> {entry.message}</div><div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{entry.createdAt}</div></div></div>)}{workActivities.length > activityLimit && <button type="button" onClick={() => setActivityLimit((n) => n + 25)} className="w-full rounded-lg border border-[hsl(var(--border))] py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer">Load more activity ({workActivities.length - activityLimit} remaining)</button>}</div></Card><Card className="p-5"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Responsibility chain</div><div className="mt-4 space-y-3 text-sm"><Chain label="Founder" value={person(item.founderId).name} /><Chain label="Manager" value={item.managerId ? person(item.managerId).name : 'Direct assignment'} /><Chain label="Team tasks" value={actor.role === 'Team member' ? `${relatedTasks.length} assigned to you` : `${relatedTasks.length} assigned`} /><Chain label="Time logged" value={hours(relatedTasks.reduce((sum, task) => sum + task.timeMinutes, 0))} /></div></Card></div></div>{taskOpen && <CreateTaskModal currentUser={actor} workId={item.id} onClose={() => setTaskOpen(false)} onCreate={(task) => { onAddTask(task); setTaskOpen(false); }} />}</>;
 }
 
 function TaskRow({ actor, task, parentWork, onOpen, onUpdate, onStartTimer, onDelete }: { actor: Person; task: WorkTask; parentWork?: WorkItem; onOpen: () => void; onUpdate: (taskId: string, patch: Partial<WorkTask>, message: string) => void; onStartTimer: (taskId: string) => void; onDelete?: (taskId: string) => void }) {
@@ -3212,7 +3194,7 @@ function TaskRow({ actor, task, parentWork, onOpen, onUpdate, onStartTimer, onDe
 
 function ReportsPage({ actor, reports, work, onSubmit, onReview }: { actor: Person; reports: ManagerReport[]; work: WorkItem[]; onSubmit: (report: Omit<ManagerReport, 'id' | 'managerId' | 'status' | 'createdAt'>) => void; onReview: (id: string, status: ManagerReport['status']) => void }) {
   const [open, setOpen] = useState(false);
-  const ownReports = actor.role === 'Founder' ? reports : reports.filter((report) => report.managerId === actor.id);
+  const ownReports = useMemo(() => (actor.role === 'Founder' ? reports : reports.filter((report) => report.managerId === actor.id)), [actor.role, actor.id, reports]);
   return <><SectionTitle eyebrow={actor.role === 'Founder' ? 'Founder reports' : actor.role === 'Manager' ? 'Reporting to founder' : 'My progress reports'} title={actor.role === 'Founder' ? 'Reports and decisions' : actor.role === 'Manager' ? 'Report to Founder' : 'My reports'} description={actor.role === 'Founder' ? 'Read consolidated manager reporting and turn operational context into decisions.' : 'Keep the next level informed with clear progress, blockers, and decisions needed.'} action={actor.role === 'Manager' && <Button onClick={() => setOpen(true)}><Plus className="size-4" />Create report</Button>} /><div className="grid gap-5">{ownReports.map((report) => <Card key={report.id} className="p-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">{report.period}</div><h2 className="mt-1 text-lg font-black">Report from {person(report.managerId).name}</h2></div><Badge className={report.status === 'Submitted' ? 'border-amber-200 bg-amber-50 text-amber-700' : report.status === 'Reviewed' ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-slate-50 text-slate-700'}>{report.status}</Badge></div><div className="mt-5 grid gap-4 text-sm md:grid-cols-2"><ReportBlock title="Completed" value={report.completed} /><ReportBlock title="In progress" value={report.inProgress} /><ReportBlock title="Blockers" value={report.blockers} /><ReportBlock title="Founder decisions" value={report.decisions} /></div>{actor.role === 'Founder' && report.status === 'Submitted' && <div className="mt-5 flex gap-2 border-t border-[hsl(var(--border))] pt-4"><Button onClick={() => onReview(report.id, 'Reviewed')}><Check className="size-4" />Mark reviewed</Button><Button variant="secondary" onClick={() => onReview(report.id, 'Needs revision')}>Request revision</Button></div>}</Card>)}{ownReports.length === 0 && <Card className="p-12 text-center text-sm text-[hsl(var(--muted-foreground))]">No reports yet.</Card>}</div>{open && <ReportModal onClose={() => setOpen(false)} onCreate={(report) => { onSubmit(report); setOpen(false); }} />}</>;
 }
 
@@ -6745,34 +6727,37 @@ function ContentCalendarPage({
   const [calDate, setCalDate] = useState<Date>(() => new Date());
 
   const fetchCalendar = useCallback(async () => {
+    setLoading(true);
     try {
-      setLoading(true);
-      const res = await apiGet<{ items: ContentCalendarItem[] }>('/content-calendar');
-      if (res && Array.isArray(res.items) && res.items.length > 0) {
-        setItems(res.items);
-        try { localStorage.setItem('arka_content_calendar', JSON.stringify(res.items)); } catch {}
-        return;
-      }
-    } catch {}
-
-    // Fallback: check Hostinger live sync
-    try {
-      const live = await fetchLiveSyncFromHostinger();
+      // 1. Reuse shared 45s cached Hostinger sync payload first (avoids redundant GETs on tab switch)
+      const live = await fetchLiveSyncFromHostinger({ caller: 'ContentCalendar' });
       if (live && Array.isArray(live.calendar) && live.calendar.length > 0) {
         setItems(live.calendar);
         try { localStorage.setItem('arka_content_calendar', JSON.stringify(live.calendar)); } catch {}
+        setLoading(false);
         return;
       }
     } catch {}
 
-    // Fallback: check localStorage
+    // 2. Fallback: cached localStorage before trying secondary endpoint
     try {
       const stored = localStorage.getItem('arka_content_calendar');
       if (stored) {
         const parsed = JSON.parse(stored);
         if (Array.isArray(parsed) && parsed.length > 0) {
           setItems(parsed);
+          setLoading(false);
+          return;
         }
+      }
+    } catch {}
+
+    // 3. Final fallback: direct content-calendar endpoint (cached 60s via apiGet)
+    try {
+      const res = await apiGet<{ items: ContentCalendarItem[] }>('/content-calendar', 60_000);
+      if (res && Array.isArray(res.items) && res.items.length > 0) {
+        setItems(res.items);
+        try { localStorage.setItem('arka_content_calendar', JSON.stringify(res.items)); } catch {}
       }
     } catch {}
 
@@ -8392,17 +8377,43 @@ function AppRouter() {
     return null;
   });
 
-  const refresh = useCallback(() => {
-    return hydrateFromApi(setDirectory, setWork, setTasks, setActivities, setComments, setReports, setLeaves, setSessions, setBreakLogs, setLeaveBalances);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const actorRef = useRef(actor);
+  actorRef.current = actor;
+  const breakLogsRef = useRef(breakLogs);
+  breakLogsRef.current = breakLogs;
+  const inFlightApprovalsRef = useRef(new Set<string>());
+
+  // Developer / Founder keyboard shortcut: Ctrl + Shift + D opens Performance Diagnostics
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        setDiagnosticsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  useEffect(() => {
-    void refresh();
-    const timer = setInterval(refresh, 5000);
+  const refresh = useCallback(() => {
+    return hydrateFromApi(setDirectory, setWork, setTasks, setActivities, setComments, setReports, setLeaves, setSessions, setBreakLogs, setLeaveBalances, true);
+  }, []);
 
-    // Instant initial load of registered employees from Hostinger & Firestore on startup
-    void fetchLiveSyncFromHostinger().then((remote) => {
-      if (remote && remote.users) {
+  // Unified Signed-In Sync Engine:
+  // - Zero polling or Firestore listeners while on the Login screen (!signedIn)
+  // - Strict [signedIn, actorId] deps: changing Break/Lunch/Online NEVER tears down listeners
+  // - Eliminates 5s 10-endpoint polling and 3s full-store polling (>99% Hostinger traffic reduction)
+  // - Visibility-aware singleton heartbeat (90s) + slow 5-minute Hostinger reconciliation
+  useEffect(() => {
+    if (!signedIn || !actorId) return;
+
+    const controller = new AbortController();
+
+    const applyHostingerSnapshot = (remote: Awaited<ReturnType<typeof fetchLiveSyncFromHostinger>>) => {
+      if (!remote || controller.signal.aborted) return;
+
+      if (remote.users && typeof remote.users === 'object') {
         setDirectory((prev) => {
           const map = new Map<string, Person>();
           initialPeople.forEach((f) => map.set(f.id, f as Person));
@@ -8411,180 +8422,123 @@ function AppRouter() {
           prev.forEach((p) => map.set(p.id, p));
           const currentDeletedIds = getDeletedEmployeeIds();
           Object.entries(remote.users).forEach(([uid, u]) => {
-              if (!uid || !u || currentDeletedIds.includes(uid)) return;
-              const existing = map.get(uid);
-              if (existing) {
-                const isCurrentActor = uid === actorId;
-                let computedPres: Presence;
-                if (isCurrentActor) {
-                  computedPres = (existing.presence && existing.presence !== 'Offline') ? existing.presence : 'Online';
-                } else {
-                  computedPres = (u.presence || 'Offline') as Presence;
-                }
+            if (!uid || !u || currentDeletedIds.includes(uid)) return;
+            const existing = map.get(uid);
+            if (existing) {
+              const isCurrentActor = uid === actorId;
+              const computedPres: Presence = isCurrentActor
+                ? ((existing.presence && existing.presence !== 'Offline') ? existing.presence : 'Online')
+                : ((u.presence || 'Offline') as Presence);
 
-                const isCorruptedName = !u.name || u.name.startsWith('person-') || u.name.startsWith('usr_');
-                const isDowngradedRole = (existing.role === 'Founder' || existing.role === 'HR Manager' || existing.role === 'Manager') && (u.role === 'Team member' || (u.role as any) === 'User');
-                const safeName = isCorruptedName ? existing.name : u.name;
-                const safeRole = isDowngradedRole ? existing.role : (u.role || existing.role);
-                const safeTitle = (!u.title || u.title === 'Team member') && existing.title ? existing.title : (u.title || existing.title);
-
-                map.set(uid, {
-                  ...existing,
-                  name: safeName,
-                  role: safeRole,
-                  title: safeTitle,
-                  password: u.password || existing.password,
-                  presence: computedPres,
-                  loginAt: u.loginAt || existing.loginAt,
-                  logoutAt: (computedPres !== 'Offline') ? null : (u.logoutAt !== undefined ? u.logoutAt : existing.logoutAt),
-                  lastActiveAt: u.lastActiveAt || existing.lastActiveAt
-                });
-              } else if (u.name && u.role && !u.name.startsWith('person-') && !u.name.startsWith('usr_')) {
-                map.set(uid, u as Person);
-              }
-            });
-
-            return deduplicatePeopleList(Array.from(map.values()));
-        });
-      }
-    });
-
-    void fetchUsersFromFirestore().then((remoteUsers) => {
-      if (Array.isArray(remoteUsers) && remoteUsers.length > 0) {
-        setDirectory((prev) => {
-          const map = new Map<string, Person>();
-          prev.forEach((p) => map.set(p.id, p));
-          remoteUsers.forEach((u) => {
-            if (u && u.id && u.name && u.role) {
-              const existing = map.get(u.id);
-              map.set(u.id, existing ? { ...existing, ...u } : (u as Person));
+              const isCorruptedName = !u.name || u.name.startsWith('person-') || u.name.startsWith('usr_');
+              const isDowngradedRole = (existing.role === 'Founder' || existing.role === 'HR Manager' || existing.role === 'Manager') && (u.role === 'Team member' || (u.role as any) === 'User');
+              map.set(uid, {
+                ...existing,
+                name: isCorruptedName ? existing.name : u.name,
+                role: isDowngradedRole ? existing.role : (u.role || existing.role),
+                title: (!u.title || u.title === 'Team member') && existing.title ? existing.title : (u.title || existing.title),
+                password: u.password || existing.password,
+                presence: computedPres,
+                loginAt: u.loginAt || existing.loginAt,
+                logoutAt: (computedPres !== 'Offline') ? null : (u.logoutAt !== undefined ? u.logoutAt : existing.logoutAt),
+                lastActiveAt: u.lastActiveAt || existing.lastActiveAt
+              });
+            } else if (u.name && u.role && !u.name.startsWith('person-') && !u.name.startsWith('usr_')) {
+              map.set(uid, u as Person);
             }
           });
+          return deduplicatePeopleList(Array.from(map.values()));
+        });
+      }
+
+      const currentDeletedTaskIds = getDeletedTaskIds();
+      if (remote.tasks && Array.isArray(remote.tasks) && remote.tasks.length > 0) {
+        setTasks((prevTasks) => {
+          const taskMap = new Map((prevTasks || []).filter((t) => !currentDeletedTaskIds.includes(t.id)).map((t) => [t.id, t]));
+          remote.tasks!.forEach((rt: WorkTask) => {
+            if (rt && rt.id && !currentDeletedTaskIds.includes(rt.id)) {
+              const localT = taskMap.get(rt.id);
+              taskMap.set(rt.id, localT ? { ...localT, ...rt } : rt);
+            }
+          });
+          return Array.from(taskMap.values());
+        });
+      }
+
+      const currentDeletedWorkIds = getDeletedWorkIds();
+      if (remote.work && Array.isArray(remote.work) && remote.work.length > 0) {
+        setWork((prevWork) => {
+          const workMap = new Map((prevWork || []).filter((w) => !currentDeletedWorkIds.includes(w.id)).map((w) => [w.id, w]));
+          remote.work!.forEach((rw: WorkItem) => {
+            if (rw && rw.id && !currentDeletedWorkIds.includes(rw.id)) {
+              const localW = workMap.get(rw.id);
+              workMap.set(rw.id, localW ? { ...localW, ...rw } : rw);
+            }
+          });
+          return Array.from(workMap.values());
+        });
+      }
+
+      const currentDeletedLeaveIds = getDeletedLeaveIds();
+      if (remote.leaves && Array.isArray(remote.leaves) && remote.leaves.length > 0) {
+        setLeaves((prevLeaves) => {
+          const leaveMap = new Map((prevLeaves || []).filter((l) => !currentDeletedLeaveIds.includes(l.id)).map((l) => [l.id, l]));
+          remote.leaves!.forEach((rl: LeaveRequest) => {
+            if (rl && rl.id && !currentDeletedLeaveIds.includes(rl.id)) {
+              const localL = leaveMap.get(rl.id);
+              leaveMap.set(rl.id, localL ? { ...localL, ...rl } : rl);
+            }
+          });
+          return Array.from(leaveMap.values());
+        });
+      }
+
+      if (remote.leave_balances && typeof remote.leave_balances === 'object') {
+        setLeaveBalances((prev) => ({ ...prev, ...remote.leave_balances }));
+      }
+
+      if (Array.isArray(remote.sessions) && remote.sessions.length > 0) {
+        setSessions((prev) => {
+          const map = new Map<string, SessionRecord>();
+          MIGRATED_SESSIONS.forEach((s) => map.set(s.id, s));
+          (prev || []).forEach((s) => map.set(s.id, s));
+          remote.sessions.forEach((s) => map.set(s.id, s));
           return Array.from(map.values());
         });
       }
+    };
+
+    // 1. Single initial cached Hostinger hydration on sign-in
+    void fetchLiveSyncFromHostinger({ caller: 'AppRouter:init', signal: controller.signal }).then(applyHostingerSnapshot);
+
+    // 2. Visibility-aware Singleton Heartbeat (every 90s — pauses when tab is hidden)
+    const stopHeartbeat = registerSingletonPoller({
+      key: 'app:presence-heartbeat',
+      component: 'AppRouter',
+      intervalMs: 90_000,
+      pauseWhenHidden: true,
+      task: async () => {
+        const cur = actorRef.current;
+        if (!cur?.id) return;
+        const pres = cur.presence || 'Online';
+        void syncPresenceToFirestore(cur.id, pres, cur.loginAt || undefined);
+        void sendHeartbeatToHostinger(cur.id, pres, cur.name, cur.role);
+      }
     });
 
-    // Hostinger Multi-Device Live Presence Sync (Runs every 3 seconds for instant automatic Founder/HR presence detection)
-    const hostingerSyncTimer = setInterval(async () => {
-      try {
-        const remote = await fetchLiveSyncFromHostinger();
-        if (remote && remote.users) {
-          setDirectory((prev) => {
-            const map = new Map<string, Person>();
-            initialPeople.forEach((f) => map.set(f.id, f as Person));
-            MIGRATED_PEOPLE.forEach((p) => map.set(p.id, p as Person));
-            prev.forEach((p) => map.set(p.id, p));
+    // 3. Slow Visibility-Aware Reconciliation (every 5 minutes) for Hostinger-only metadata (leave_balances, calendar)
+    const stopReconcile = registerSingletonPoller({
+      key: 'app:hostinger-reconcile',
+      component: 'AppRouter',
+      intervalMs: 300_000,
+      pauseWhenHidden: true,
+      task: async () => {
+        const remote = await fetchLiveSyncFromHostinger({ force: true, caller: 'AppRouter:reconcile', signal: controller.signal });
+        applyHostingerSnapshot(remote);
+      }
+    });
 
-            const currentDeletedIds = getDeletedEmployeeIds();
-            Object.entries(remote.users).forEach(([uid, u]) => {
-              if (!uid || !u || currentDeletedIds.includes(uid)) return;
-              const existing = map.get(uid);
-              if (existing) {
-                const isCurrentActor = uid === actorId;
-                let computedPres: Presence;
-                if (isCurrentActor) {
-                  computedPres = (existing.presence && existing.presence !== 'Offline') ? existing.presence : 'Online';
-                } else {
-                  computedPres = (u.presence || 'Offline') as Presence;
-                }
-
-                const isCorruptedName = !u.name || u.name.startsWith('person-') || u.name.startsWith('usr_');
-                const isDowngradedRole = (existing.role === 'Founder' || existing.role === 'HR Manager' || existing.role === 'Manager') && (u.role === 'Team member' || (u.role as any) === 'User');
-                const safeName = isCorruptedName ? existing.name : u.name;
-                const safeRole = isDowngradedRole ? existing.role : (u.role || existing.role);
-                const safeTitle = (!u.title || u.title === 'Team member') && existing.title ? existing.title : (u.title || existing.title);
-
-                map.set(uid, {
-                  ...existing,
-                  name: safeName,
-                  role: safeRole,
-                  title: safeTitle,
-                  password: u.password || existing.password,
-                  presence: computedPres,
-                  loginAt: u.loginAt || existing.loginAt,
-                  logoutAt: (computedPres !== 'Offline') ? null : (u.logoutAt !== undefined ? u.logoutAt : existing.logoutAt),
-                  lastActiveAt: u.lastActiveAt || existing.lastActiveAt
-                });
-              } else if (u.name && u.role && !u.name.startsWith('person-') && !u.name.startsWith('usr_')) {
-                map.set(uid, u as Person);
-              }
-            });
-
-            return deduplicatePeopleList(Array.from(map.values()));
-          });
-
-          // Sync remote tasks from Hostinger outside setDirectory
-          const currentDeletedTaskIds = getDeletedTaskIds();
-          if (remote.tasks && Array.isArray(remote.tasks) && remote.tasks.length > 0) {
-            setTasks((prevTasks) => {
-              const taskMap = new Map((prevTasks || []).filter((t) => !currentDeletedTaskIds.includes(t.id)).map((t) => [t.id, t]));
-              remote.tasks!.forEach((rt: WorkTask) => {
-                if (rt && rt.id && !currentDeletedTaskIds.includes(rt.id)) {
-                  const localT = taskMap.get(rt.id);
-                  taskMap.set(rt.id, localT ? { ...localT, ...rt } : rt);
-                }
-              });
-              return Array.from(taskMap.values());
-            });
-          }
-
-          // Sync remote work from Hostinger
-          const currentDeletedWorkIds = getDeletedWorkIds();
-          if (remote.work && Array.isArray(remote.work) && remote.work.length > 0) {
-            setWork((prevWork) => {
-              const workMap = new Map((prevWork || []).filter((w) => !currentDeletedWorkIds.includes(w.id)).map((w) => [w.id, w]));
-              remote.work!.forEach((rw: WorkItem) => {
-                if (rw && rw.id && !currentDeletedWorkIds.includes(rw.id)) {
-                  const localW = workMap.get(rw.id);
-                  workMap.set(rw.id, localW ? { ...localW, ...rw } : rw);
-                }
-              });
-              return Array.from(workMap.values());
-            });
-          }
-
-          // Sync remote leaves from Hostinger
-          const currentDeletedLeaveIds = getDeletedLeaveIds();
-          if (remote.leaves && Array.isArray(remote.leaves) && remote.leaves.length > 0) {
-            setLeaves((prevLeaves) => {
-              const leaveMap = new Map((prevLeaves || []).filter((l) => !currentDeletedLeaveIds.includes(l.id)).map((l) => [l.id, l]));
-              remote.leaves!.forEach((rl: LeaveRequest) => {
-                if (rl && rl.id && !currentDeletedLeaveIds.includes(rl.id)) {
-                  const localL = leaveMap.get(rl.id);
-                  leaveMap.set(rl.id, localL ? { ...localL, ...rl } : rl);
-                }
-              });
-              return Array.from(leaveMap.values());
-            });
-          }
-
-          // Sync remote leave balances from Hostinger
-          if (remote.leave_balances && typeof remote.leave_balances === 'object') {
-            setLeaveBalances((prev) => ({ ...prev, ...remote.leave_balances }));
-          }
-
-          if (Array.isArray(remote.sessions) && remote.sessions.length > 0) {
-            setSessions((prev) => {
-              const map = new Map<string, SessionRecord>();
-              MIGRATED_SESSIONS.forEach((s) => map.set(s.id, s));
-              (prev || []).forEach((s) => map.set(s.id, s));
-              remote.sessions.forEach((s) => map.set(s.id, s));
-              return Array.from(map.values());
-            });
-          }
-        }
-      } catch {}
-    }, 3000);
-    const heartbeatTimer = setInterval(() => { 
-      if (signedIn && actor?.id) { 
-        apiPost('/auth/heartbeat', {}).catch(() => {}); 
-        void syncPresenceToFirestore(actor.id, actor.presence || 'Online', actor.loginAt || undefined);
-        void sendHeartbeatToHostinger(actor.id, actor.presence || 'Online', actor.name, actor.role);
-      } 
-    }, 15000);
-
-    // Real-time Firestore Users Listener (Instantly broadcasts online presence across devices)
+    // 4. Bounded Singleton Firestore Real-Time Listeners (instant cross-device sync, zero Hostinger load!)
     const unsubUsers = subscribeToUsersFromFirestore((remoteUsers) => {
       setDirectory((prev) => {
         const map = new Map<string, Person>();
@@ -8595,8 +8549,8 @@ function AppRouter() {
           if (!u || !u.id) return;
           const existing = map.get(u.id);
           const isLocalActiveBreak = u.id === actorId && existing && (existing.presence === 'Break' || existing.presence === 'Lunch');
-          map.set(u.id, { 
-            ...(existing || {}), 
+          map.set(u.id, {
+            ...(existing || {}),
             ...u,
             presence: isLocalActiveBreak ? existing.presence : (u.presence || existing?.presence || 'Offline'),
             logoutAt: (u.presence && u.presence !== 'Offline') ? null : (u.logoutAt !== undefined ? u.logoutAt : existing?.logoutAt)
@@ -8606,7 +8560,6 @@ function AppRouter() {
       });
     });
 
-    // Real-time Firestore Sessions Listener (Broadcasting login/logout and 9h shifts)
     const unsubSessions = subscribeToSessionsFromFirestore((remoteSessions) => {
       setSessions((prev) => {
         const map = new Map<string, SessionRecord>();
@@ -8617,7 +8570,6 @@ function AppRouter() {
       });
     });
 
-    // Real-time Firestore Tasks Listener (Instant notification when manager assigns a task)
     const unsubTasks = subscribeToTasksFromFirestore((remoteTasks) => {
       const curDelTasks = getDeletedTaskIds();
       setTasks((prev) => {
@@ -8629,7 +8581,6 @@ function AppRouter() {
       });
     });
 
-    // Real-time Firestore Work Listener
     const unsubWork = subscribeToWorkFromFirestore((remoteWork) => {
       const curDelWork = getDeletedWorkIds();
       setWork((prev) => {
@@ -8641,7 +8592,6 @@ function AppRouter() {
       });
     });
 
-    // Real-time Firestore Leaves Listener
     const unsubLeaves = subscribeToLeavesFromFirestore((remoteLeaves) => {
       const curDelLeaveIds = getDeletedLeaveIds();
       setLeaves((prev) => {
@@ -8653,24 +8603,24 @@ function AppRouter() {
       });
     });
 
-    return () => { 
-      clearInterval(timer); 
-      clearInterval(heartbeatTimer);
-      clearInterval(hostingerSyncTimer); 
+    return () => {
+      controller.abort();
+      stopHeartbeat();
+      stopReconcile();
       unsubUsers();
       unsubSessions();
       unsubTasks();
       unsubWork();
       unsubLeaves();
     };
-  }, [signedIn, refresh, actor?.id, actor?.presence, actor?.loginAt]);
+  }, [signedIn, actorId]);
 
   const handleLogout = useCallback(async (customAlert?: string) => {
     if (actor?.id) {
       const nowIso = new Date().toISOString();
       const todayStr = TODAY;
       const localTodayStr = new Date().toLocaleDateString('en-CA');
-      void syncPresenceToFirestore(actor.id, 'Offline');
+      void syncPresenceToFirestore(actor.id, 'Offline', undefined, true);
       void syncPresenceToHostinger(actor.id, 'Offline', undefined, nowIso, actor.name, actor.role);
       const openSession = (sessions || []).find((s) => s.userId === actor.id && (s.date === todayStr || s.date === localTodayStr) && !s.logoutAt);
       if (openSession) {
@@ -8873,8 +8823,13 @@ function AppRouter() {
     };
 
     check9hShift();
-    const interval = setInterval(check9hShift, 5000);
-    return () => clearInterval(interval);
+    return registerSingletonPoller({
+      key: 'app:9h-shift-watchdog',
+      component: 'AppRouter',
+      intervalMs: 30_000,
+      pauseWhenHidden: false,
+      task: check9hShift
+    });
   }, [signedIn, actor?.id, actor?.role, firstLoginToday, shiftTargetInfo, handleLogout]);
 
 
@@ -8933,7 +8888,7 @@ function AppRouter() {
         dueDate: matchingTask.dueDate,
         founderId: 'usr-monika',
         managerId: matchingTask.managerId || null,
-        stage: matchingTask.stage === 'Completed' || matchingTask.stage === 'Approved' ? 'Completed' : 'In Progress',
+        stage: (matchingTask.stage === 'Completed' || matchingTask.stage === 'Approved' ? 'Completed' : 'In Progress') as Stage,
         progress: matchingTask.progress || 0,
         createdAt: matchingTask.dueDate
       };
@@ -8979,7 +8934,7 @@ function AppRouter() {
 
       // 2. Instant broadcast to Hostinger and Firestore so polling loops NEVER overwrite it
       void syncPresenceToHostinger(actor.id, presence, undefined, undefined, actor.name, actor.role);
-      void syncPresenceToFirestore(actor.id, presence, actor.loginAt || undefined);
+      void syncPresenceToFirestore(actor.id, presence, actor.loginAt || undefined, true);
 
       if (presence === 'Break' || presence === 'Lunch') {
         const stats = getDailyBreakMinutes(actor.id, TODAY, breakLogs);
@@ -8997,7 +8952,8 @@ function AppRouter() {
           userId: actor.id,
           date: TODAY,
           type: presence,
-          startAt: nowIso
+          startAt: nowIso,
+          durationMinutes: 0
         };
 
         // Add to local break logs state immediately
@@ -9096,7 +9052,7 @@ function AppRouter() {
           if (parsed.userId === actor.id && parsed.presence === actor.presence && parsed.expiresAt && parsed.expiresAt > Date.now()) {
             expiresAt = parsed.expiresAt;
           } else {
-            const stats = getDailyBreakMinutes(actor.id, TODAY, breakLogs);
+            const stats = getDailyBreakMinutes(actor.id, TODAY, breakLogsRef.current);
             const slotLimit = actor.presence === 'Break' ? 15 : 60;
             const sessionMaxMinutes = actor.role === 'Founder'
               ? slotLimit
@@ -9106,7 +9062,7 @@ function AppRouter() {
             localStorage.setItem('arka_presence_timer', JSON.stringify({ userId: actor.id, presence: actor.presence, expiresAt }));
           }
         } catch {
-          const stats = getDailyBreakMinutes(actor.id, TODAY, breakLogs);
+          const stats = getDailyBreakMinutes(actor.id, TODAY, breakLogsRef.current);
           const slotLimit = actor.presence === 'Break' ? 15 : 60;
           const sessionMaxMinutes = actor.role === 'Founder'
             ? slotLimit
@@ -9116,7 +9072,7 @@ function AppRouter() {
           localStorage.setItem('arka_presence_timer', JSON.stringify({ userId: actor.id, presence: actor.presence, expiresAt }));
         }
       } else {
-        const stats = getDailyBreakMinutes(actor.id, TODAY, breakLogs);
+        const stats = getDailyBreakMinutes(actor.id, TODAY, breakLogsRef.current);
         const slotLimit = actor.presence === 'Break' ? 15 : 60;
         const sessionMaxMinutes = actor.role === 'Founder'
           ? slotLimit
@@ -9152,7 +9108,7 @@ function AppRouter() {
       setTimerSecondsRemaining(null);
       return () => {};
     }
-  }, [signedIn, actor?.id, actor?.presence, breakLogs, handleLogout]);
+  }, [signedIn, actor?.id, actor?.presence, handleLogout]);
   const addActivity = async (workId: string, message: string, tone: Activity['tone'] = 'normal') => { 
     try {
       const res = await apiPost<{item: Activity}>('/activities', { workId, actorId: actor.id, message, tone });
@@ -9565,7 +9521,7 @@ function AppRouter() {
       console.warn('Delete person notice:', err);
     }
   };
-  const addLeave = async (data: Omit<LeaveRequest, 'id' | 'status' | 'approvedBy' | 'createdAt'> & { userId?: string; status?: LeaveStatus; approvedBy?: string | null }) => { 
+  const addLeave = async (data: Omit<LeaveRequest, 'id' | 'userId' | 'status' | 'approvedBy' | 'createdAt'> & { userId?: string; status?: LeaveStatus; approvedBy?: string | null }) => { 
     const newLeaveId = `leave-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const newLeave: LeaveRequest = {
       id: newLeaveId,
@@ -9702,35 +9658,43 @@ function AppRouter() {
     });
   };
 
-  const updateLeave = async (id: string, status: LeaveStatus) => { 
-    const existing = leaves.find((l) => l.id === id);
-    const updatedLeave: LeaveRequest = existing
-      ? { ...existing, status, approvedBy: actor.id }
-      : { id, userId: '', leaveType: 'Casual', startDate: TODAY, endDate: TODAY, reason: '', status, approvedBy: actor.id, createdAt: new Date().toISOString() };
-
-    // 1. Instant 0ms optimistic UI update
-    setLeaves((all) => all.map((l) => l.id === id ? updatedLeave : l));
-
-    // 2. Persistent localStorage
-    if (existing) {
-      saveCustomLeave(updatedLeave);
-    }
-
-    // 3. Multi-device sync
-    void syncUpdateLeaveToHostinger(id, { status, approvedBy: actor.id });
-    void syncLeaveToFirestore(updatedLeave);
-
-    // 4. Toast notification
-    toast({
-      title: `Leave ${status}`,
-      description: `Leave request has been marked as ${status} by ${actor.name}.`,
-    });
-
-    // 5. Background backend patch
+  const updateLeave = async (id: string, status: LeaveStatus) => {
+    const lockKey = `${id}:${status}`;
+    if (inFlightApprovalsRef.current.has(lockKey)) return;
+    inFlightApprovalsRef.current.add(lockKey);
     try {
-      await apiPatch(`/leaves/${id}`, { status, approvedBy: actor.id });
-    } catch (err) {
-      console.warn('Backend updateLeave notice:', err);
+      const existing = leaves.find((l) => l.id === id);
+      if (existing && existing.status === status) return;
+      const updatedLeave: LeaveRequest = existing
+        ? { ...existing, status, approvedBy: actor.id }
+        : { id, userId: '', leaveType: 'Casual', startDate: TODAY, endDate: TODAY, reason: '', status, approvedBy: actor.id, createdAt: new Date().toISOString() };
+
+      // 1. Instant 0ms optimistic UI update
+      setLeaves((all) => all.map((l) => l.id === id ? updatedLeave : l));
+
+      // 2. Persistent localStorage
+      if (existing) {
+        saveCustomLeave(updatedLeave);
+      }
+
+      // 3. Multi-device sync
+      void syncUpdateLeaveToHostinger(id, { status, approvedBy: actor.id });
+      void syncLeaveToFirestore(updatedLeave);
+
+      // 4. Toast notification
+      toast({
+        title: `Leave ${status}`,
+        description: `Leave request has been marked as ${status} by ${actor.name}.`,
+      });
+
+      // 5. Background backend patch
+      try {
+        await apiPatch(`/leaves/${id}`, { status, approvedBy: actor.id });
+      } catch (err) {
+        console.warn('Backend updateLeave notice:', err);
+      }
+    } finally {
+      setTimeout(() => inFlightApprovalsRef.current.delete(lockKey), 1500);
     }
   };
 
@@ -9953,8 +9917,8 @@ function AppRouter() {
       }
     }
 
-    // 5. Fallback: Hostinger direct login endpoint
-    if (!authenticatedUser && !matched) {
+    // 5. Server-side verification: Hostinger direct login endpoint (handles server-stored custom passwords safely without exposing passwords in GET)
+    if (!authenticatedUser) {
       try {
         const hostingerUrl = typeof window !== 'undefined'
           ? (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
@@ -10029,15 +9993,16 @@ function AppRouter() {
     });
 
     // Real-time multi-device sync for presence (Firestore + Hostinger Production API)
-    void syncPresenceToFirestore(authenticatedUser.id, 'Online', nowIso);
+    void syncPresenceToFirestore(authenticatedUser.id, 'Online', nowIso, true);
     void syncPresenceToHostinger(authenticatedUser.id, 'Online', nowIso, undefined, authenticatedUser.name, authenticatedUser.role);
 
-    // Close any previous open session for this user so earlier worked time is locked in
+    // Close any previous open session for this user & create new session in one atomic Firestore batch
+    const firestoreBatchOps: Array<{ collectionName: string; id: string; data: any }> = [];
     const updatedPrevSessions = (sessions || []).map((s) => {
       if (s.userId === authenticatedUser.id && (s.date === localToday || s.date === TODAY) && !s.logoutAt) {
         const dur = Math.max(1, Math.floor((new Date(nowIso).getTime() - new Date(s.loginAt).getTime()) / 60000));
         const closed = { ...s, logoutAt: nowIso, durationMinutes: dur };
-        void syncSessionToFirestore(closed);
+        firestoreBatchOps.push({ collectionName: 'sessions', id: closed.id, data: closed });
         void syncSessionToHostinger(closed);
         return closed;
       }
@@ -10056,15 +10021,9 @@ function AppRouter() {
     const nextSessions = [newSession, ...updatedPrevSessions];
     setSessions(nextSessions);
     saveStoredSessions(nextSessions);
-    void syncSessionToFirestore(newSession);
+    firestoreBatchOps.push({ collectionName: 'sessions', id: newSession.id, data: newSession });
+    void batchWriteToFirestore(firestoreBatchOps);
     void syncSessionToHostinger(newSession);
-
-    // Background notify backend
-    fetch(`${API_BASE}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: cleanEmail, password: cleanPassword })
-    }).catch(() => {});
 
     setLocation(authenticatedUser.role === 'Team member' ? '/my-work' : '/dashboard');
     return { ok: true };
@@ -10129,13 +10088,24 @@ function AppRouter() {
     </Shell>
   );
 
+  const lazyFallback = (
+    <div className="flex min-h-[50vh] items-center justify-center">
+      <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-3 text-xs font-bold text-slate-600 shadow-xs">
+        <span className="size-4 animate-spin rounded-full border-2 border-slate-200 border-t-[#f8c329]" />
+        Loading module...
+      </div>
+    </div>
+  );
+
   const page = location === '/sales-portal' ? (
-    <NativeSalesCrmHub
-      actorName={actor.name}
-      actorRole={actor.role}
-      isAllowed={canAccessSales}
-      requiredRole="Founders, Sales Head (Nilesh), BD (Dhuruv) & HR (Sanjana)"
-    />
+    <Suspense fallback={lazyFallback}>
+      <NativeSalesCrmHub
+        actorName={actor.name}
+        actorRole={actor.role}
+        isAllowed={canAccessSales}
+        requiredRole="Founders, Sales Head (Nilesh), BD (Dhuruv) & HR (Sanjana)"
+      />
+    </Suspense>
   ) : location === '/accounts-portal' ? (
     <PortalFrame
       title="ARKA Finance & Accounts"
@@ -10166,7 +10136,9 @@ function AppRouter() {
   ) : location === '/insights' ? (
     <InsightsPage work={scopeWork} tasks={scopeTasks} />
   ) : location === '/documents' ? (
-    <DocumentHub currentUser={actor} allPeople={runtimePeople} tasks={scopeTasks} />
+    <Suspense fallback={lazyFallback}>
+      <DocumentHub currentUser={actor} allPeople={runtimePeople} tasks={scopeTasks} />
+    </Suspense>
   ) : location === '/work' ? (
     <WorkListPage title="Company work" description="Centralized pipeline of active client deliverables and internal initiatives." work={scopeWork} tasks={scopeTasks} onOpen={openWork} onCreate={actor.role === 'Founder' ? () => setCreateOpen(true) : undefined} onAssignTask={() => setTaskModalOpen(true)} onUpdateTask={updateTask} onDeleteTask={deleteTask} createButtonLabel="New Work / Client" />
   ) : location === '/assignments' ? (
@@ -10236,6 +10208,11 @@ function AppRouter() {
           onConfirmLogout={handleConfirmEodLogout}
           onClose={() => setEodModalOpen(false)}
         />
+      )}
+      {diagnosticsOpen && (
+        <Suspense fallback={null}>
+          <PerformanceDiagnosticsModal onClose={() => setDiagnosticsOpen(false)} />
+        </Suspense>
       )}
     </Shell>
   );

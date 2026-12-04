@@ -7,16 +7,22 @@ import {
   setDoc,
   getDocs,
   getDoc,
-  updateDoc,
   deleteDoc,
   onSnapshot,
   query,
-  orderBy,
+  where,
+  limit,
+  startAfter,
+  writeBatch,
   type Firestore,
   type Unsubscribe,
+  type Query,
+  type QueryDocumentSnapshot,
+  type DocumentData,
 } from 'firebase/firestore';
+import { perfMonitor } from './perfMonitor';
 
-const env = import.meta.env;
+const env = (import.meta as any).env || {};
 
 // Allow stored custom Firebase config if founder configured one in UI
 function getActiveFirebaseConfig() {
@@ -54,6 +60,21 @@ try {
 export const firebaseApp = app;
 export const auth: Auth = getAuth(app);
 export const db: Firestore = getFirestore(app);
+
+// Optional Firebase App Check initialization (activated only when site key env var is set)
+// Keeps existing requests working seamlessly until reCAPTCHA v3 is configured in Firebase Console.
+if (typeof window !== 'undefined' && env.VITE_FIREBASE_APP_CHECK_SITE_KEY) {
+  import('firebase/app-check')
+    .then(({ initializeAppCheck, ReCaptchaV3Provider }) => {
+      initializeAppCheck(app, {
+        provider: new ReCaptchaV3Provider(env.VITE_FIREBASE_APP_CHECK_SITE_KEY),
+        isTokenAutoRefreshEnabled: true,
+      });
+    })
+    .catch((err) => {
+      console.warn('Firebase App Check setup notice:', err);
+    });
+}
 
 // Data Types
 export interface FirebasePerson {
@@ -118,52 +139,235 @@ function sanitizeForFirestore<T>(data: T): Record<string, any> {
   return clean;
 }
 
+// ======================== READ CACHE & IN-FLIGHT DEDUP ========================
+const readCache = new Map<string, { data: any[]; expiresAt: number }>();
+const readInFlight = new Map<string, Promise<any[]>>();
+
+function invalidateFirestoreReadCache(collectionName?: string) {
+  if (!collectionName) {
+    readCache.clear();
+    return;
+  }
+  for (const k of readCache.keys()) {
+    if (k.startsWith(`${collectionName}:`)) {
+      readCache.delete(k);
+    }
+  }
+}
+
+async function cachedGetDocs(
+  cacheKey: string,
+  collectionName: string,
+  q: Query<DocumentData>,
+  ttlMs = 30_000,
+  caller = 'firebase'
+): Promise<any[]> {
+  const cached = readCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    perfMonitor.recordHttp({ url: `firestore:${collectionName}`, method: 'GET', caller, outcome: 'cache_hit' });
+    return cached.data;
+  }
+  const existing = readInFlight.get(cacheKey);
+  if (existing) {
+    perfMonitor.recordHttp({ url: `firestore:${collectionName}`, method: 'GET', caller, outcome: 'deduplicated' });
+    return existing;
+  }
+
+  const p = (async () => {
+    try {
+      const snapshot = await getDocs(q);
+      const items: any[] = [];
+      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
+      perfMonitor.recordFirestoreRead(collectionName, snapshot.size, caller);
+      if (ttlMs > 0) {
+        readCache.set(cacheKey, { data: items, expiresAt: Date.now() + ttlMs });
+      }
+      return items;
+    } catch (err) {
+      console.warn(`Firestore fetch (${collectionName}) warning:`, err);
+      return [];
+    } finally {
+      readInFlight.delete(cacheKey);
+    }
+  })();
+
+  readInFlight.set(cacheKey, p);
+  return p;
+}
+
+// ======================== SINGLETON LISTENER REGISTRY ========================
+// Guarantees at most ONE active onSnapshot listener per collection key across the entire app.
+interface SharedListener {
+  unsubscribe: Unsubscribe;
+  callbacks: Set<(items: any[]) => void>;
+  lastItems: any[] | null;
+}
+
+const activeSharedListeners = new Map<string, SharedListener>();
+
+function subscribeSingleton(
+  key: string,
+  collectionName: string,
+  q: Query<DocumentData>,
+  onUpdate: (items: any[]) => void,
+  component = 'AppRouter'
+): Unsubscribe {
+  let shared = activeSharedListeners.get(key);
+
+  if (shared) {
+    shared.callbacks.add(onUpdate);
+    // Immediately hydrate new subscriber from cached snapshot without extra Firestore read
+    if (shared.lastItems && shared.lastItems.length > 0) {
+      onUpdate(shared.lastItems);
+    }
+  } else {
+    const callbacks = new Set<(items: any[]) => void>([onUpdate]);
+    perfMonitor.registerListener(key, collectionName, component);
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const items: any[] = [];
+        snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
+        const entry = activeSharedListeners.get(key);
+        if (entry) {
+          entry.lastItems = items;
+        }
+        // Count changed docs on subsequent updates, full size on initial snapshot
+        const docChangesCount = snapshot.docChanges().length || snapshot.size;
+        perfMonitor.recordListenerSnapshot(key, docChangesCount);
+        if (items.length > 0) {
+          callbacks.forEach((cb) => {
+            try { cb(items); } catch {}
+          });
+        }
+      },
+      (err) => {
+        console.warn(`Firestore listener (${collectionName}) notice:`, err);
+      }
+    );
+
+    shared = { unsubscribe, callbacks, lastItems: null };
+    activeSharedListeners.set(key, shared);
+  }
+
+  let detached = false;
+  return () => {
+    if (detached) return;
+    detached = true;
+    const entry = activeSharedListeners.get(key);
+    if (!entry) return;
+    entry.callbacks.delete(onUpdate);
+    if (entry.callbacks.size === 0) {
+      entry.unsubscribe();
+      activeSharedListeners.delete(key);
+      perfMonitor.unregisterListener(key);
+    }
+  };
+}
+
+// ======================== PAGINATED ONE-TIME QUERY HELPER ========================
+export interface PaginatedResult<T> {
+  items: T[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export async function fetchPaginatedCollection<T = any>(
+  collectionName: string,
+  pageSize = 50,
+  cursor?: QueryDocumentSnapshot<DocumentData> | null,
+  caller = 'pagination'
+): Promise<PaginatedResult<T>> {
+  try {
+    const colRef = collection(db, collectionName);
+    const q = cursor
+      ? query(colRef, startAfter(cursor), limit(pageSize))
+      : query(colRef, limit(pageSize));
+    const snapshot = await getDocs(q);
+    const items: T[] = [];
+    snapshot.forEach((d) => items.push({ id: d.id, ...d.data() } as T));
+    perfMonitor.recordFirestoreRead(collectionName, snapshot.size, caller);
+    const lastDoc = snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
+    return {
+      items,
+      lastDoc,
+      hasMore: snapshot.docs.length === pageSize,
+    };
+  } catch (err) {
+    console.warn(`Firestore paginated fetch (${collectionName}) warning:`, err);
+    return { items: [], lastDoc: null, hasMore: false };
+  }
+}
+
+// ======================== BATCHED WRITES ========================
+export async function batchWriteToFirestore(
+  operations: Array<{ collectionName: string; id: string; data: any }>
+): Promise<void> {
+  if (!operations.length) return;
+  try {
+    // Firestore batch limit is 500 ops per commit
+    for (let i = 0; i < operations.length; i += 450) {
+      const chunk = operations.slice(i, i + 450);
+      const batch = writeBatch(db);
+      const nowIso = new Date().toISOString();
+      chunk.forEach((op) => {
+        const ref = doc(db, op.collectionName, op.id);
+        batch.set(ref, { ...sanitizeForFirestore(op.data), updatedAt: nowIso }, { merge: true });
+      });
+      await batch.commit();
+      perfMonitor.recordFirestoreWrite(chunk[0].collectionName, 'batchWrite', true, chunk.length);
+    }
+  } catch (err) {
+    console.warn('Firestore batchWrite warning:', err);
+  }
+}
+
 // ======================== FIRESTORE USER OPERATIONS ========================
 export async function syncUserToFirestore(user: any): Promise<void> {
   try {
     const userDocRef = doc(db, 'users', user.id);
     await setDoc(userDocRef, { ...sanitizeForFirestore(user), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache('users');
+    perfMonitor.recordFirestoreWrite('users', 'syncUser');
   } catch (err) {
     console.warn('Firestore syncUser warning:', err);
   }
 }
 
-// Real-time Firestore Users Listener (Instantly broadcasts online presence across devices)
+export async function fetchSingleUserFromFirestore(userId: string): Promise<any | null> {
+  try {
+    const snap = await getDoc(doc(db, 'users', userId));
+    perfMonitor.recordFirestoreRead('users', 1, 'fetchSingleUser');
+    return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+  } catch (err) {
+    console.warn('Firestore fetchSingleUser warning:', err);
+    return null;
+  }
+}
+
+// Real-time Firestore Users Listener (Bounded to 100 employees, Singleton)
 export function subscribeToUsersFromFirestore(onUpdate: (users: any[]) => void): Unsubscribe {
   try {
-    const q = collection(db, 'users');
-    return onSnapshot(q, (snapshot) => {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      if (items.length > 0) {
-        onUpdate(items);
-      }
-    }, (err) => {
-      console.warn('Realtime Firestore user subscription notice:', err);
-    });
+    const q = query(collection(db, 'users'), limit(100));
+    return subscribeSingleton('singleton:users', 'users', q, onUpdate, 'AppRouter');
   } catch (err) {
     console.warn('Realtime Firestore subscription setup error:', err);
     return () => {};
   }
 }
 
-export async function fetchUsersFromFirestore(): Promise<any[]> {
-  try {
-    const snapshot = await getDocs(collection(db, 'users'));
-    if (!snapshot.empty) {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      return items;
-    }
-  } catch (err) {
-    console.warn('Firestore fetchUsers warning:', err);
-  }
-  return [];
+export async function fetchUsersFromFirestore(force = false): Promise<any[]> {
+  if (force) invalidateFirestoreReadCache('users');
+  const q = query(collection(db, 'users'), limit(100));
+  return cachedGetDocs('users:all', 'users', q, force ? 0 : 45_000, 'fetchUsers');
 }
 
 export async function deleteUserFromFirestore(userId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'users', userId));
+    invalidateFirestoreReadCache('users');
+    perfMonitor.recordFirestoreDelete('users', 'deleteUser');
   } catch (err) {
     console.warn('Firestore deleteUser warning:', err);
   }
@@ -174,6 +378,8 @@ export async function syncWorkToFirestore(work: any): Promise<void> {
   try {
     const workDocRef = doc(db, 'work', work.id);
     await setDoc(workDocRef, { ...sanitizeForFirestore(work), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache('work');
+    perfMonitor.recordFirestoreWrite('work', 'syncWork');
   } catch (err) {
     console.warn('Firestore syncWork warning:', err);
   }
@@ -182,37 +388,23 @@ export async function syncWorkToFirestore(work: any): Promise<void> {
 export async function deleteWorkFromFirestore(workId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'work', workId));
+    invalidateFirestoreReadCache('work');
+    perfMonitor.recordFirestoreDelete('work', 'deleteWork');
   } catch (err) {
     console.warn('Firestore deleteWork warning:', err);
   }
 }
 
-export async function fetchWorkFromFirestore(): Promise<any[]> {
-  try {
-    const snapshot = await getDocs(collection(db, 'work'));
-    if (!snapshot.empty) {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push(d.data()));
-      return items;
-    }
-  } catch (err) {
-    console.warn('Firestore fetchWork warning:', err);
-  }
-  return [];
+export async function fetchWorkFromFirestore(force = false): Promise<any[]> {
+  if (force) invalidateFirestoreReadCache('work');
+  const q = query(collection(db, 'work'), limit(150));
+  return cachedGetDocs('work:bounded', 'work', q, force ? 0 : 60_000, 'fetchWork');
 }
 
 export function subscribeToWorkFromFirestore(onUpdate: (work: any[]) => void): Unsubscribe {
   try {
-    const colRef = collection(db, 'work');
-    return onSnapshot(colRef, (snapshot) => {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      if (items.length > 0) {
-        onUpdate(items);
-      }
-    }, (err) => {
-      console.warn('Work subscription error:', err);
-    });
+    const q = query(collection(db, 'work'), limit(150));
+    return subscribeSingleton('singleton:work', 'work', q, onUpdate, 'AppRouter');
   } catch (err) {
     console.warn('subscribeToWork error:', err);
     return () => {};
@@ -224,6 +416,8 @@ export async function syncTaskToFirestore(task: any): Promise<void> {
   try {
     const taskDocRef = doc(db, 'tasks', task.id);
     await setDoc(taskDocRef, { ...sanitizeForFirestore(task), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache('tasks');
+    perfMonitor.recordFirestoreWrite('tasks', 'syncTask');
   } catch (err) {
     console.warn('Firestore syncTask warning:', err);
   }
@@ -231,16 +425,8 @@ export async function syncTaskToFirestore(task: any): Promise<void> {
 
 export function subscribeToTasksFromFirestore(onUpdate: (tasks: any[]) => void): Unsubscribe {
   try {
-    const colRef = collection(db, 'tasks');
-    return onSnapshot(colRef, (snapshot) => {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      if (items.length > 0) {
-        onUpdate(items);
-      }
-    }, (err) => {
-      console.warn('Tasks subscription error:', err);
-    });
+    const q = query(collection(db, 'tasks'), limit(300));
+    return subscribeSingleton('singleton:tasks', 'tasks', q, onUpdate, 'AppRouter');
   } catch (err) {
     console.warn('subscribeToTasks error:', err);
     return () => {};
@@ -250,33 +436,45 @@ export function subscribeToTasksFromFirestore(onUpdate: (tasks: any[]) => void):
 export async function deleteTaskFromFirestore(taskId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'tasks', taskId));
+    invalidateFirestoreReadCache('tasks');
+    perfMonitor.recordFirestoreDelete('tasks', 'deleteTask');
   } catch (err) {
     console.warn('Firestore deleteTask warning:', err);
   }
 }
 
-export async function fetchTasksFromFirestore(): Promise<any[]> {
-  try {
-    const snapshot = await getDocs(collection(db, 'tasks'));
-    if (!snapshot.empty) {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      return items;
-    }
-  } catch (err) {
-    console.warn('Firestore fetchTasks warning:', err);
-  }
-  return [];
+export async function fetchTasksFromFirestore(force = false): Promise<any[]> {
+  if (force) invalidateFirestoreReadCache('tasks');
+  const q = query(collection(db, 'tasks'), limit(300));
+  return cachedGetDocs('tasks:bounded', 'tasks', q, force ? 0 : 45_000, 'fetchTasks');
 }
 
 // ======================== FIRESTORE PRESENCE & SESSIONS ========================
-export async function syncPresenceToFirestore(userId: string, presence: string, loginAt?: string): Promise<void> {
+// Deduplicates identical presence heartbeats within 60s to prevent excessive Firestore writes
+const lastPresenceWrite = new Map<string, { sig: string; ts: number }>();
+
+export async function syncPresenceToFirestore(
+  userId: string,
+  presence: string,
+  loginAt?: string,
+  force = false
+): Promise<void> {
+  const sig = `${presence}:${loginAt || ''}`;
+  const prev = lastPresenceWrite.get(userId);
+  const now = Date.now();
+  // Always allow immediate state transitions (e.g. Online -> Break or -> Offline);
+  // throttle only repeated identical heartbeats within 75 seconds.
+  if (!force && prev && prev.sig === sig && now - prev.ts < 75_000) {
+    perfMonitor.recordFirestoreNoopWriteSkipped();
+    return;
+  }
+
   try {
     const userDocRef = doc(db, 'users', userId);
-    const updateData: Record<string, any> = { 
+    const updateData: Record<string, any> = {
       id: userId,
-      presence, 
-      lastActiveAt: new Date().toISOString() 
+      presence,
+      lastActiveAt: new Date().toISOString()
     };
     if (presence !== 'Offline') {
       updateData.logoutAt = null;
@@ -287,6 +485,8 @@ export async function syncPresenceToFirestore(userId: string, presence: string, 
       updateData.loginAt = loginAt;
     }
     await setDoc(userDocRef, updateData, { merge: true });
+    lastPresenceWrite.set(userId, { sig, ts: now });
+    perfMonitor.recordFirestoreWrite('users', 'syncPresence');
   } catch (err) {
     console.warn('Firestore syncPresence warning:', err);
   }
@@ -296,42 +496,35 @@ export async function syncSessionToFirestore(session: any): Promise<void> {
   try {
     const sessionDocRef = doc(db, 'sessions', session.id);
     await setDoc(sessionDocRef, sanitizeForFirestore(session), { merge: true });
+    invalidateFirestoreReadCache('sessions');
+    perfMonitor.recordFirestoreWrite('sessions', 'syncSession');
   } catch (err) {
     console.warn('Firestore syncSession warning:', err);
   }
 }
 
-// Real-time Firestore Sessions Listener (Instantly broadcasts login/logout and attendance across all devices)
+// Real-time Firestore Sessions Listener (Bounded to recent 30 days + limit 250, Singleton)
 export function subscribeToSessionsFromFirestore(onUpdate: (sessions: any[]) => void): Unsubscribe {
   try {
-    const q = collection(db, 'sessions');
-    return onSnapshot(q, (snapshot) => {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      if (items.length > 0) {
-        onUpdate(items);
-      }
-    }, (err) => {
-      console.warn('Realtime Firestore session subscription notice:', err);
-    });
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    const cutoff30Days = d.toISOString().slice(0, 10);
+    const q = query(collection(db, 'sessions'), where('date', '>=', cutoff30Days), limit(250));
+    return subscribeSingleton('singleton:sessions:30d', 'sessions', q, onUpdate, 'AppRouter');
   } catch (err) {
     console.warn('Realtime Firestore session setup error:', err);
     return () => {};
   }
 }
 
-export async function fetchSessionsFromFirestore(): Promise<any[]> {
-  try {
-    const snapshot = await getDocs(collection(db, 'sessions'));
-    if (!snapshot.empty) {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      return items;
-    }
-  } catch (err) {
-    console.warn('Firestore fetchSessions warning:', err);
-  }
-  return [];
+export async function fetchSessionsFromFirestore(dateRangeStart?: string): Promise<any[]> {
+  const cutoff = dateRangeStart || (() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    return d.toISOString().slice(0, 10);
+  })();
+  const q = query(collection(db, 'sessions'), where('date', '>=', cutoff), limit(250));
+  return cachedGetDocs(`sessions:${cutoff}`, 'sessions', q, 45_000, 'fetchSessions');
 }
 
 // ======================== FIRESTORE BREAK LOGS ========================
@@ -339,23 +532,16 @@ export async function syncBreakLogToFirestore(log: any): Promise<void> {
   try {
     const logDocRef = doc(db, 'break_logs', log.id);
     await setDoc(logDocRef, sanitizeForFirestore(log), { merge: true });
+    invalidateFirestoreReadCache('break_logs');
+    perfMonitor.recordFirestoreWrite('break_logs', 'syncBreakLog');
   } catch (err) {
     console.warn('Firestore syncBreakLog warning:', err);
   }
 }
 
 export async function fetchBreakLogsFromFirestore(): Promise<any[]> {
-  try {
-    const snapshot = await getDocs(collection(db, 'break_logs'));
-    if (!snapshot.empty) {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      return items;
-    }
-  } catch (err) {
-    console.warn('Firestore fetchBreakLogs warning:', err);
-  }
-  return [];
+  const q = query(collection(db, 'break_logs'), limit(150));
+  return cachedGetDocs('break_logs:recent', 'break_logs', q, 60_000, 'fetchBreakLogs');
 }
 
 // ======================== FIRESTORE LEAVES ========================
@@ -363,6 +549,8 @@ export async function syncLeaveToFirestore(leave: any): Promise<void> {
   try {
     const leaveDocRef = doc(db, 'leaves', leave.id);
     await setDoc(leaveDocRef, sanitizeForFirestore(leave), { merge: true });
+    invalidateFirestoreReadCache('leaves');
+    perfMonitor.recordFirestoreWrite('leaves', 'syncLeave');
   } catch (err) {
     console.warn('Firestore syncLeave warning:', err);
   }
@@ -370,16 +558,8 @@ export async function syncLeaveToFirestore(leave: any): Promise<void> {
 
 export function subscribeToLeavesFromFirestore(onUpdate: (leaves: any[]) => void): Unsubscribe {
   try {
-    const colRef = collection(db, 'leaves');
-    return onSnapshot(colRef, (snapshot) => {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      if (items.length > 0) {
-        onUpdate(items);
-      }
-    }, (err) => {
-      console.warn('Leaves subscription error:', err);
-    });
+    const q = query(collection(db, 'leaves'), limit(150));
+    return subscribeSingleton('singleton:leaves', 'leaves', q, onUpdate, 'AppRouter');
   } catch (err) {
     console.warn('subscribeToLeaves error:', err);
     return () => {};
@@ -390,23 +570,17 @@ export async function deleteLeaveFromFirestore(leaveId: string): Promise<void> {
   try {
     const leaveDocRef = doc(db, 'leaves', leaveId);
     await deleteDoc(leaveDocRef);
+    invalidateFirestoreReadCache('leaves');
+    perfMonitor.recordFirestoreDelete('leaves', 'deleteLeave');
   } catch (err) {
     console.warn('Firestore deleteLeave warning:', err);
   }
 }
 
-export async function fetchLeavesFromFirestore(): Promise<any[]> {
-  try {
-    const snapshot = await getDocs(collection(db, 'leaves'));
-    if (!snapshot.empty) {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      return items;
-    }
-  } catch (err) {
-    console.warn('Firestore fetchLeaves warning:', err);
-  }
-  return [];
+export async function fetchLeavesFromFirestore(force = false): Promise<any[]> {
+  if (force) invalidateFirestoreReadCache('leaves');
+  const q = query(collection(db, 'leaves'), limit(150));
+  return cachedGetDocs('leaves:bounded', 'leaves', q, force ? 0 : 60_000, 'fetchLeaves');
 }
 
 // ======================== FIRESTORE ACTIVITIES ========================
@@ -414,26 +588,19 @@ export async function syncActivityToFirestore(act: any): Promise<void> {
   try {
     const actDocRef = doc(db, 'activities', act.id);
     await setDoc(actDocRef, sanitizeForFirestore(act), { merge: true });
+    invalidateFirestoreReadCache('activities');
+    perfMonitor.recordFirestoreWrite('activities', 'syncActivity');
   } catch (err) {
     console.warn('Firestore syncActivity warning:', err);
   }
 }
 
-export async function fetchActivitiesFromFirestore(): Promise<any[]> {
-  try {
-    const snapshot = await getDocs(collection(db, 'activities'));
-    if (!snapshot.empty) {
-      const items: any[] = [];
-      snapshot.forEach((d) => items.push({ id: d.id, ...d.data() }));
-      return items;
-    }
-  } catch (err) {
-    console.warn('Firestore fetchActivities warning:', err);
-  }
-  return [];
+export async function fetchActivitiesFromFirestore(maxCount = 50): Promise<any[]> {
+  const q = query(collection(db, 'activities'), limit(maxCount));
+  return cachedGetDocs(`activities:${maxCount}`, 'activities', q, 60_000, 'fetchActivities');
 }
 
-// ======================== SEEDING ALL MIGRATED DATA ========================
+// ======================== SEEDING ALL MIGRATED DATA (BATCHED) ========================
 export async function seedAllMigratedDataToFirestore(
   people: any[],
   work: any[],
@@ -442,17 +609,13 @@ export async function seedAllMigratedDataToFirestore(
   breakLogs: any[]
 ): Promise<void> {
   try {
-    console.log('Seeding company operational data to Firebase Firestore...');
-    const promises: Promise<any>[] = [];
-    
-    people.forEach((p) => promises.push(syncUserToFirestore({ ...p, presence: 'Offline' })));
-    work.forEach((w) => promises.push(syncWorkToFirestore(w)));
-    tasks.forEach((t) => promises.push(syncTaskToFirestore(t)));
-    leaves.forEach((l) => promises.push(syncLeaveToFirestore(l)));
-    breakLogs.forEach((b) => promises.push(syncBreakLogToFirestore(b)));
-
-    await Promise.allSettled(promises);
-    console.log('Firebase Firestore seeding complete!');
+    const ops: Array<{ collectionName: string; id: string; data: any }> = [];
+    people.forEach((p) => ops.push({ collectionName: 'users', id: p.id, data: { ...p, presence: 'Offline' } }));
+    work.forEach((w) => ops.push({ collectionName: 'work', id: w.id, data: w }));
+    tasks.forEach((t) => ops.push({ collectionName: 'tasks', id: t.id, data: t }));
+    leaves.forEach((l) => ops.push({ collectionName: 'leaves', id: l.id, data: l }));
+    breakLogs.forEach((b) => ops.push({ collectionName: 'break_logs', id: b.id, data: b }));
+    await batchWriteToFirestore(ops);
   } catch (err) {
     console.warn('Firestore seeding notice:', err);
   }
@@ -463,23 +626,14 @@ export async function syncRecordToFirestore(collectionName: string, id: string, 
   try {
     const docRef = doc(db, collectionName, id);
     await setDoc(docRef, { ...sanitizeForFirestore(data), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache(collectionName);
+    perfMonitor.recordFirestoreWrite(collectionName, 'syncRecord');
   } catch (err) {
     console.warn(`Firestore syncRecord (${collectionName}) warning:`, err);
   }
 }
 
-export async function fetchRecordsFromFirestore<T>(collectionName: string): Promise<T[]> {
-  try {
-    const snapshot = await getDocs(collection(db, collectionName));
-    if (!snapshot.empty) {
-      const items: T[] = [];
-      snapshot.forEach((d) => {
-        items.push(d.data() as T);
-      });
-      return items;
-    }
-  } catch (err) {
-    console.warn(`Firestore fetchRecords (${collectionName}) warning:`, err);
-  }
-  return [];
+export async function fetchRecordsFromFirestore<T>(collectionName: string, maxCount = 100): Promise<T[]> {
+  const q = query(collection(db, collectionName), limit(maxCount));
+  return cachedGetDocs(`${collectionName}:${maxCount}`, collectionName, q, 60_000, 'fetchRecords') as Promise<T[]>;
 }

@@ -52,11 +52,11 @@ test('rejecting leave leaves attendance unchanged and non-Founders cannot decide
   assert.deepEqual(updateLeaveStatus([pendingRahulLeave], pendingRahulLeave.id, 'Approved', people[1]), [pendingRahulLeave]);
 });
 
-test('demo authentication accepts the requested three role accounts and rejects non-matching passwords', () => {
-  assert.deepEqual(authenticateDemoUser('arka@founder', '1234'), { id: 'maya', role: 'Founder', name: 'Founder' });
-  assert.deepEqual(authenticateDemoUser('arka@manager', '1234'), { id: 'priya', role: 'Manager', name: 'Manager' });
-  assert.deepEqual(authenticateDemoUser('arka@teammember', '1234'), { id: 'rahul', role: 'Team member', name: 'Team Member 1' });
-  assert.equal(authenticateDemoUser('arka@founder', 'wrong-password'), null);
+test('demo authentication accepts canonical role accounts and rejects non-matching passwords', () => {
+  assert.deepEqual(authenticateDemoUser('monika@arkadigitalmedia.com', 'admin1234'), { id: 'usr_founder', role: 'Founder', name: 'Monika S' });
+  assert.deepEqual(authenticateDemoUser('batulwork0710@gmail.com', '1234'), { id: 'person-1789544813478', role: 'Manager', name: 'Batul' });
+  assert.deepEqual(authenticateDemoUser('nileshrawat1325@gmail.com', '1234'), { id: 'person-1789555841194', role: 'Team member', name: 'Nilesh Rawat' });
+  assert.equal(authenticateDemoUser('monika@arkadigitalmedia.com', 'wrong-password'), null);
   assert.equal(authenticateDemoUser('arka@unknown', '1234'), null);
 });
 

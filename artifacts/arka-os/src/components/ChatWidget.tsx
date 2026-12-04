@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { io, Socket } from "socket.io-client";
+import { managedFetch } from "../services/requestManager";
 import { 
   MessageCircle, 
   X, 
@@ -44,19 +45,24 @@ const SOCKET_URL = import.meta.env.VITE_SOCKET_URL ?? (
     : 'http://localhost:5000'
 );
 
-async function fetchChatHistory(peerId: string, currentUserId: string): Promise<Message[]> {
+async function fetchChatHistory(peerId: string, currentUserId: string, signal?: AbortSignal): Promise<Message[]> {
   try {
     const token = sessionStorage.getItem("arka_token") || localStorage.getItem("arka_token");
-    const res = await fetch(`${API_BASE}/messages?peerId=${encodeURIComponent(peerId)}&userId=${encodeURIComponent(currentUserId)}`, {
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
+    const res = await managedFetch<{ items?: Message[] }>(
+      `${API_BASE}/messages?peerId=${encodeURIComponent(peerId)}&userId=${encodeURIComponent(currentUserId)}`,
+      {
+        method: "GET",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        ttlMs: 30_000,
+        timeoutMs: 6000,
+        maxRetries: 0,
+        caller: "ChatWidget:history",
+        signal
       }
-    });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return data.items || [];
-  } catch (err) {
-    console.error("Failed to load chat history", err);
+    );
+    if (!res.ok || !res.data) return [];
+    return res.data.items || [];
+  } catch {
     return [];
   }
 }
@@ -64,17 +70,18 @@ async function fetchChatHistory(peerId: string, currentUserId: string): Promise<
 async function postChatMessage(payload: Partial<Message>): Promise<void> {
   try {
     const token = sessionStorage.getItem("arka_token") || localStorage.getItem("arka_token");
-    await fetch(`${API_BASE}/messages`, {
+    await managedFetch(`${API_BASE}/messages`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...(token ? { Authorization: `Bearer ${token}` } : {})
       },
-      body: JSON.stringify(payload)
+      body: payload,
+      timeoutMs: 6000,
+      maxRetries: 0,
+      caller: "ChatWidget:send"
     });
-  } catch (err) {
-    console.error("Failed to post message fallback", err);
-  }
+  } catch {}
 }
 
 function formatMessageTime(isoStr?: string): string {
@@ -106,15 +113,19 @@ export function ChatWidget({ currentUser, allPeople }: { currentUser: Person | n
     isOpenRef.current = isOpen;
   }, [isOpen]);
 
-  // Initialize Socket.io connection once per user
+  // Lazy-initialize Socket.io ONLY when the chat drawer is opened (prevents background polling storms!)
   useEffect(() => {
-    if (!currentUserId) return;
+    if (!currentUserId || !isOpen) return;
 
     const token = sessionStorage.getItem("arka_token") || localStorage.getItem("arka_token") || "mock-token";
     const newSocket = io(SOCKET_URL, {
       auth: { token },
       path: "/socket.io/",
-      transports: ["websocket", "polling"]
+      transports: ["websocket"],
+      reconnectionAttempts: 3,
+      reconnectionDelay: 3000,
+      reconnectionDelayMax: 15000,
+      timeout: 5000
     });
 
     setSocket(newSocket);
@@ -158,13 +169,15 @@ export function ChatWidget({ currentUser, allPeople }: { currentUser: Person | n
 
     return () => {
       newSocket.close();
+      setSocket(null);
     };
-  }, [currentUserId]);
+  }, [currentUserId, isOpen]);
 
-  // Load message history when activeTarget or currentUserId changes
+  // Load message history ONLY when chat drawer is open
   useEffect(() => {
-    if (!currentUserId) return;
+    if (!currentUserId || !isOpen) return;
 
+    const controller = new AbortController();
     let isCancelled = false;
     
     // Only show loading indicator if thread is empty/never loaded
@@ -175,7 +188,7 @@ export function ChatWidget({ currentUser, allPeople }: { currentUser: Person | n
       return prev;
     });
 
-    fetchChatHistory(activeTarget, currentUserId).then(items => {
+    fetchChatHistory(activeTarget, currentUserId, controller.signal).then(items => {
       if (isCancelled) return;
       setMessagesByTarget(prev => ({
         ...prev,
@@ -197,8 +210,9 @@ export function ChatWidget({ currentUser, allPeople }: { currentUser: Person | n
 
     return () => {
       isCancelled = true;
+      controller.abort();
     };
-  }, [activeTarget, currentUserId]);
+  }, [activeTarget, currentUserId, isOpen]);
 
   // Auto scroll when message list changes
   useEffect(() => {

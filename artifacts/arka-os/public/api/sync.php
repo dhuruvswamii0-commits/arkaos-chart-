@@ -167,6 +167,42 @@ $MASTER_USERS = [
 ];
 
 // Function to save store safely with flock
+function sanitizeUserForOutput($user) {
+    if (!is_array($user)) return $user;
+    unset($user['password']);
+    return $user;
+}
+
+function sanitizeUsersMapForOutput($users) {
+    if (!is_array($users)) return [];
+    $out = [];
+    foreach ($users as $k => $u) {
+        $out[$k] = sanitizeUserForOutput($u);
+    }
+    return $out;
+}
+
+function checkLoginRateLimit() {
+    $ip = isset($_SERVER['REMOTE_ADDR']) ? preg_replace('/[^0-9a-fA-F:.]/', '', $_SERVER['REMOTE_ADDR']) : 'unknown';
+    $rateFile = sys_get_temp_dir() . '/arka_login_rl_' . md5($ip) . '.json';
+    $now = time();
+    $attempts = [];
+    if (file_exists($rateFile)) {
+        $raw = @file_get_contents($rateFile);
+        $decoded = $raw ? @json_decode($raw, true) : null;
+        if (is_array($decoded)) {
+            $attempts = array_values(array_filter($decoded, function($ts) use ($now) { return ($now - $ts) < 60; }));
+        }
+    }
+    if (count($attempts) >= 20) {
+        http_response_code(429);
+        echo json_encode(['ok' => false, 'error' => 'Too many login attempts. Please wait 1 minute and try again.']);
+        exit;
+    }
+    $attempts[] = $now;
+    @file_put_contents($rateFile, json_encode($attempts), LOCK_EX);
+}
+
 function saveStore($file, $data) {
     $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
     $fp = @fopen($file, 'c+');
@@ -321,10 +357,15 @@ if (!$endpoint && isset($_SERVER['REQUEST_URI'])) {
 }
 $method = $_SERVER['REQUEST_METHOD'];
 
-// Parse JSON body if present
+// Parse JSON body if present (enforce 2MB max payload guard)
 $input = [];
 if ($method === 'POST' || $method === 'PATCH' || $method === 'PUT') {
     $rawBody = @file_get_contents('php://input');
+    if ($rawBody !== false && strlen($rawBody) > 2 * 1024 * 1024) {
+        http_response_code(413);
+        echo json_encode(['ok' => false, 'error' => 'Payload too large']);
+        exit;
+    }
     if ($rawBody) {
         $input = @json_decode($rawBody, true) ?: [];
     }
@@ -536,7 +577,7 @@ if (!empty($endpoint)) {
 
     if ($resource === 'people' || $resource === 'users') {
         if ($method === 'GET') {
-            echo json_encode(['ok' => true, 'items' => array_values($store['users'])]);
+            echo json_encode(['ok' => true, 'items' => array_values(sanitizeUsersMapForOutput($store['users']))]);
             exit;
         }
         if ($method === 'POST') {
@@ -561,7 +602,7 @@ if (!empty($endpoint)) {
                     'lastActiveAt' => date('c')
                 ]);
                 saveStore($dataFile, $store);
-                echo json_encode(['ok' => true, 'item' => $store['users'][$uid]]);
+                echo json_encode(['ok' => true, 'item' => sanitizeUserForOutput($store['users'][$uid])]);
                 exit;
             }
         }
@@ -595,7 +636,7 @@ if (!empty($endpoint)) {
                 'logoutAt' => ($presence === 'Offline') ? ($logoutAt ?: $nowIso) : null
             ]);
             saveStore($dataFile, $store);
-            echo json_encode(['ok' => true, 'user' => $store['users'][$userId]]);
+            echo json_encode(['ok' => true, 'user' => sanitizeUserForOutput($store['users'][$userId])]);
             exit;
         }
     }
@@ -603,18 +644,27 @@ if (!empty($endpoint)) {
     if ($resource === 'heartbeat') {
         $userId = isset($input['userId']) ? trim($input['userId']) : '';
         if ($userId) {
+            $now = time();
+            $nextPres = isset($input['presence']) ? trim($input['presence']) : 'Online';
+            $needsWrite = false;
             if (isset($store['users'][$userId])) {
-                $store['users'][$userId]['lastActiveAt'] = date('c');
-                if (isset($input['presence'])) {
-                    $store['users'][$userId]['presence'] = $input['presence'];
+                $prevTs = !empty($store['users'][$userId]['lastActiveAt']) ? strtotime($store['users'][$userId]['lastActiveAt']) : 0;
+                $prevPres = isset($store['users'][$userId]['presence']) ? $store['users'][$userId]['presence'] : 'Offline';
+                if ($prevPres !== $nextPres || ($now - $prevTs) >= 45) {
+                    $store['users'][$userId]['lastActiveAt'] = date('c', $now);
+                    $store['users'][$userId]['presence'] = $nextPres;
+                    $needsWrite = true;
                 }
             } else if (isset($MASTER_USERS[$userId])) {
                 $store['users'][$userId] = array_merge($MASTER_USERS[$userId], [
-                    'lastActiveAt' => date('c'),
-                    'presence' => isset($input['presence']) ? $input['presence'] : 'Online'
+                    'lastActiveAt' => date('c', $now),
+                    'presence' => $nextPres
                 ]);
+                $needsWrite = true;
             }
-            saveStore($dataFile, $store);
+            if ($needsWrite) {
+                saveStore($dataFile, $store);
+            }
         }
         echo json_encode(['ok' => true]);
         exit;
@@ -720,9 +770,10 @@ if (($method === 'GET' && empty($action)) || $action === 'get' || $type === 'get
         saveStore($dataFile, $store);
     }
 
+    header('Cache-Control: private, max-age=5');
     echo json_encode([
         'ok' => true,
-        'users' => $store['users'],
+        'users' => sanitizeUsersMapForOutput($store['users']),
         'sessions' => $store['sessions'],
         'tasks' => $store['tasks'],
         'work' => $store['work'],
@@ -737,6 +788,7 @@ if (($method === 'GET' && empty($action)) || $action === 'get' || $type === 'get
 
 // ======================== AUTHENTICATION / LOGIN ========================
 if ($type === 'auth' || $type === 'login') {
+    checkLoginRateLimit();
     $email = isset($input['email']) ? strtolower(trim($input['email'])) : '';
     $password = isset($input['password']) ? trim($input['password']) : '';
 
@@ -804,7 +856,7 @@ if ($type === 'auth' || $type === 'login') {
         }
 
         if ($isValid) {
-            echo json_encode(['ok' => true, 'user' => $matchedUser]);
+            echo json_encode(['ok' => true, 'user' => sanitizeUserForOutput($matchedUser)]);
             exit;
         } else {
             echo json_encode(['ok' => false, 'error' => 'Incorrect password']);
@@ -846,7 +898,7 @@ if ($type === 'addUser' || $type === 'updateUser') {
     ]);
     saveStore($dataFile, $store);
 
-    echo json_encode(['ok' => true, 'user' => $store['users'][$userId]]);
+    echo json_encode(['ok' => true, 'user' => sanitizeUserForOutput($store['users'][$userId])]);
     exit;
 }
 
@@ -1207,7 +1259,7 @@ if ($type === 'presence') {
 
     saveStore($dataFile, $store);
 
-    echo json_encode(['ok' => true, 'user' => $store['users'][$userId]]);
+    echo json_encode(['ok' => true, 'user' => sanitizeUserForOutput($store['users'][$userId])]);
     exit;
 }
 
@@ -1215,18 +1267,28 @@ if ($type === 'heartbeat') {
     $userId = isset($input['userId']) ? trim($input['userId']) : '';
     if ($userId) {
         $store = loadStore($dataFile);
+        $now = time();
+        $nextPres = isset($input['presence']) ? trim($input['presence']) : 'Online';
+        $needsWrite = false;
         if (isset($store['users'][$userId])) {
-            $store['users'][$userId]['lastActiveAt'] = date('c');
-            if (isset($input['presence'])) {
-                $store['users'][$userId]['presence'] = $input['presence'];
+            $prevTs = !empty($store['users'][$userId]['lastActiveAt']) ? strtotime($store['users'][$userId]['lastActiveAt']) : 0;
+            $prevPres = isset($store['users'][$userId]['presence']) ? $store['users'][$userId]['presence'] : 'Offline';
+            // Skip disk rewrite if same presence was recorded < 45 seconds ago (protects shared Hostinger SSD)
+            if ($prevPres !== $nextPres || ($now - $prevTs) >= 45) {
+                $store['users'][$userId]['lastActiveAt'] = date('c', $now);
+                $store['users'][$userId]['presence'] = $nextPres;
+                $needsWrite = true;
             }
         } else if (isset($MASTER_USERS[$userId])) {
             $store['users'][$userId] = array_merge($MASTER_USERS[$userId], [
-                'lastActiveAt' => date('c'),
-                'presence' => isset($input['presence']) ? $input['presence'] : 'Online'
+                'lastActiveAt' => date('c', $now),
+                'presence' => $nextPres
             ]);
+            $needsWrite = true;
         }
-        saveStore($dataFile, $store);
+        if ($needsWrite) {
+            saveStore($dataFile, $store);
+        }
     }
     echo json_encode(['ok' => true]);
     exit;

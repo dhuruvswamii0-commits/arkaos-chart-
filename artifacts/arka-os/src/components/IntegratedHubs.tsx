@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { useState, useEffect, useMemo, useRef } from 'react';
+import { fetchLiveSyncFromHostinger, syncLeadToHostinger, syncDeleteLeadFromHostinger } from '../services/hostingerSync';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -64,6 +65,19 @@ export interface IntegratedLead {
   serviceInterest: string;
   nextAction: string | null;
   followUpDate: string;
+  followUpTime?: string;
+  followUpMonth?: string;
+  estimatedValue?: string;
+  callHistory?: Array<{
+    id: string;
+    timestamp: string;
+    callerName?: string;
+    outcome: string;
+    outcomeLabel?: string;
+    notes: string;
+    nextFollowUp?: string;
+    durationSeconds?: number;
+  }>;
   lastOutcome?: string;
   callMonth?: string;
   callDate?: string;
@@ -326,62 +340,42 @@ export function NativeSalesCrmHub({
     } catch {}
   }, [leads]);
 
-  // Background live sync with Hostinger API
+  // Background live sync with Hostinger API (uses shared 45s TTL cache + deduplication)
   useEffect(() => {
     let isMounted = true;
+    const controller = new AbortController();
     async function loadRemoteLeads() {
       try {
-        const syncUrl = typeof window !== 'undefined' && window.location.protocol === 'file:'
-          ? 'https://hub.arkadigitalmedia.com/api/sync.php?action=get'
-          : `${window.location.origin}/api/sync.php?action=get`;
-        const res = await fetch(`${syncUrl}&_t=${Date.now()}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.ok && Array.isArray(data.leads) && data.leads.length > 0 && isMounted) {
-            setLeads(prev => {
-              const map = new Map<string, IntegratedLead>(prev.map(l => [l.id, l]));
-              data.leads.forEach((rl: IntegratedLead) => {
-                if (rl && rl.id) {
-                  const existing = map.get(rl.id);
-                  map.set(rl.id, existing ? { ...existing, ...rl } : rl);
-                }
-              });
-              return Array.from(map.values());
+        const data = await fetchLiveSyncFromHostinger({ caller: 'SalesCRM', signal: controller.signal });
+        if (data && Array.isArray(data.leads) && data.leads.length > 0 && isMounted) {
+          setLeads(prev => {
+            const map = new Map<string, IntegratedLead>(prev.map(l => [l.id, l]));
+            data.leads!.forEach((rl: IntegratedLead) => {
+              if (rl && rl.id) {
+                const existing = map.get(rl.id);
+                map.set(rl.id, existing ? { ...existing, ...rl } : rl);
+              }
             });
-          }
+            return Array.from(map.values());
+          });
         }
       } catch {}
     }
     void loadRemoteLeads();
-    return () => { isMounted = false; };
+    return () => {
+      isMounted = false;
+      controller.abort();
+    };
   }, []);
 
-  // Helper to sync lead change to Hostinger backend
+  // Helper to sync lead change to Hostinger backend (invalidates cache cleanly)
   const pushLeadSync = async (updatedLead: IntegratedLead) => {
-    try {
-      const syncUrl = typeof window !== 'undefined' && window.location.protocol === 'file:'
-        ? 'https://hub.arkadigitalmedia.com/api/sync.php'
-        : `${window.location.origin}/api/sync.php`;
-      await fetch(syncUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'addLead', lead: updatedLead })
-      });
-    } catch {}
+    await syncLeadToHostinger(updatedLead);
   };
 
   // Helper to sync lead deletion to Hostinger
   const pushLeadDelete = async (leadId: string) => {
-    try {
-      const syncUrl = typeof window !== 'undefined' && window.location.protocol === 'file:'
-        ? 'https://hub.arkadigitalmedia.com/api/sync.php'
-        : `${window.location.origin}/api/sync.php`;
-      await fetch(syncUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'deleteLead', id: leadId })
-      });
-    } catch {}
+    await syncDeleteLeadFromHostinger(leadId);
   };
 
   // 2. Navigation & Filter States
@@ -394,6 +388,12 @@ export function NativeSalesCrmHub({
   const [selectedSource, setSelectedSource] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const LEADS_PER_PAGE = 25;
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [queueTab, followUpFilter, selectedMonth, selectedSheetFilter, selectedBatchFilter, selectedTemperature, selectedSource, searchQuery]);
 
   // 3. Power-Dialer / Call Logger Modal State
   const [activeLeadModal, setActiveLeadModal] = useState<IntegratedLead | null>(null);
@@ -1319,7 +1319,7 @@ export function NativeSalesCrmHub({
           </div>
         ) : (
           <div className="divide-y divide-slate-100">
-            {filteredLeads.map((lead) => {
+            {filteredLeads.slice((currentPage - 1) * LEADS_PER_PAGE, currentPage * LEADS_PER_PAGE).map((lead) => {
               const isOverdue = lead.followUpDate && lead.followUpDate < TODAY && lead.status !== 'WON' && lead.status !== 'LOST';
               const isToday = lead.followUpDate === TODAY;
               const isReplier = lead.status === 'INTERESTED' || lead.lastOutcome === 'SPOKE_INTERESTED' || lead.lastOutcome === 'SPOKE_CALLBACK';
@@ -1480,6 +1480,34 @@ export function NativeSalesCrmHub({
                 </div>
               );
             })}
+            {filteredLeads.length > LEADS_PER_PAGE && (
+              <div className="flex items-center justify-between bg-slate-50/70 px-6 py-3.5 text-xs">
+                <span className="font-semibold text-slate-600">
+                  Showing {(currentPage - 1) * LEADS_PER_PAGE + 1}–{Math.min(currentPage * LEADS_PER_PAGE, filteredLeads.length)} of {filteredLeads.length} leads
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={currentPage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    Previous
+                  </button>
+                  <span className="font-bold text-slate-700">
+                    Page {currentPage} / {Math.ceil(filteredLeads.length / LEADS_PER_PAGE)}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={currentPage >= Math.ceil(filteredLeads.length / LEADS_PER_PAGE)}
+                    onClick={() => setCurrentPage((p) => Math.min(Math.ceil(filteredLeads.length / LEADS_PER_PAGE), p + 1))}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

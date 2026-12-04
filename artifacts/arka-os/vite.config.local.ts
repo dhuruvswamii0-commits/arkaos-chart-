@@ -713,6 +713,21 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, 'dist/public'),
     emptyOutDir: true,
+    chunkSizeWarningLimit: 750,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('firebase')) return 'vendor-firebase';
+          if (id.includes('xlsx')) return 'vendor-xlsx';
+          if (id.includes('recharts') || id.includes('d3-') || id.includes('framer-motion')) return 'vendor-charts';
+          if (id.includes('socket.io') || id.includes('engine.io')) return 'vendor-socket';
+          if (id.includes('@radix-ui') || id.includes('lucide-react')) return 'vendor-ui';
+          if (id.includes('react-dom') || id.includes('/react/') || id.includes('wouter') || id.includes('@tanstack')) return 'vendor-react';
+          return undefined;
+        },
+      },
+    },
   },
   define: {
     'process.env.REACT_APP_HOSTINGER': JSON.stringify(process.env.REACT_APP_HOSTINGER || ''),

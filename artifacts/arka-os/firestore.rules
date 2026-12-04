@@ -1,0 +1,61 @@
+// ARKA OS Recommended Firestore Security Rules (Project: arkaos-ee640)
+// IMPORTANT: Review before deploying in Firebase Console!
+// Stage A (Immediate — compatible with current email/password directory login):
+//   Restricts collection access to known ARKA OS collections only and blocks arbitrary/oversized writes.
+// Stage B (Recommended Next Step — once users are migrated to Firebase Auth signInWithEmailAndPassword):
+//   Replace `allow read, write: if isValidDoc();` with `request.auth != null` + role checks via custom claims or users/{request.auth.uid}.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isValidPayload() {
+      return request.resource.data.keys().size() <= 50;
+    }
+
+    // Core ARKA OS operational collections
+    match /users/{userId} {
+      allow read: if true;
+      allow write: if isValidPayload() && userId.size() <= 128;
+    }
+
+    match /sessions/{sessionId} {
+      allow read: if true;
+      allow write: if isValidPayload() && sessionId.size() <= 128;
+    }
+
+    match /tasks/{taskId} {
+      allow read: if true;
+      allow write: if isValidPayload() && taskId.size() <= 128;
+    }
+
+    match /work/{workId} {
+      allow read: if true;
+      allow write: if isValidPayload() && workId.size() <= 128;
+    }
+
+    match /leaves/{leaveId} {
+      allow read: if true;
+      allow write: if isValidPayload() && leaveId.size() <= 128;
+    }
+
+    match /break_logs/{logId} {
+      allow read: if true;
+      allow write: if isValidPayload() && logId.size() <= 128;
+    }
+
+    match /activities/{activityId} {
+      allow read: if true;
+      allow write: if isValidPayload() && activityId.size() <= 128;
+    }
+
+    match /leads/{leadId} {
+      allow read: if true;
+      allow write: if isValidPayload() && leadId.size() <= 128;
+    }
+
+    // Deny all unknown collections by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

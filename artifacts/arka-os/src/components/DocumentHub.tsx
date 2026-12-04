@@ -3,6 +3,7 @@ import { Card, CardHeader, CardTitle, CardContent } from "./ui/card";
 import { Button } from "./ui/button";
 import { Upload, FileText } from "lucide-react";
 import type { Person, WorkTask } from "../App";
+import { managedFetch } from "../services/requestManager";
 
 interface DocumentItem {
   id: string;
@@ -20,20 +21,28 @@ export function DocumentHub({ currentUser, allPeople, tasks }: { currentUser: Pe
   const [selectedTaskId, setSelectedTaskId] = useState<string>("");
 
   useEffect(() => {
-    fetchDocuments();
+    const controller = new AbortController();
+    void fetchDocuments(controller.signal);
+    return () => controller.abort();
   }, []);
 
-  const fetchDocuments = async () => {
+  const fetchDocuments = async (signal?: AbortSignal) => {
     try {
-      // In a real app with proper auth headers
-      const token = localStorage.getItem("token") || "mock-token";
-      const res = await fetch("/api/assets/documents", {
-        headers: { "Authorization": `Bearer ${token}` }
+      const token = localStorage.getItem("arka_token") || sessionStorage.getItem("arka_token") || "";
+      const res = await managedFetch<{ items?: DocumentItem[] }>("/api/assets/documents", {
+        method: "GET",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        ttlMs: 60_000,
+        timeoutMs: 6000,
+        maxRetries: 0,
+        caller: "DocumentHub",
+        signal
       });
-      const data = await res.json();
-      setDocuments(data.items || []);
-    } catch (err) {
-      console.error("Failed to fetch documents", err);
+      if (res.ok && res.data) {
+        setDocuments(res.data.items || []);
+      }
+    } catch {
+      // Keep empty list gracefully
     } finally {
       setLoading(false);
     }

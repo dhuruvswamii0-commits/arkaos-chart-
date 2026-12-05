@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --config vite.config.local.ts --host 0.0.0.0",
     "build": "vite build --config vite.config.local.ts",
-    "build:hostinger": "cross-env REACT_APP_HOSTINGER=true vite build --config vite.config.local.ts"
+    "build:hostinger": "cross-env VITE_ENABLE_HOSTINGER_SYNC=true REACT_APP_HOSTINGER=true vite build --config vite.config.local.ts",
+    "deploy:firebase": "npm run build && npx -y firebase-tools@latest deploy --only hosting --project arkaos-ee640"
   },
   "dependencies": {
     "@capacitor/android": "^8.5.3",

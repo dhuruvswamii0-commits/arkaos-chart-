@@ -1,6 +1,17 @@
 import * as XLSX from 'xlsx';
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { fetchLiveSyncFromHostinger, syncLeadToHostinger, syncDeleteLeadFromHostinger } from '../services/hostingerSync';
+import {
+  fetchLeadsFromFirestore,
+  subscribeToLeadsFromFirestore,
+  syncLeadToFirestore,
+  batchSyncLeadsToFirestore,
+  deleteLeadFromFirestore,
+} from '../services/firebase';
+import {
+  isHostingerSyncEnabled,
+  syncLeadToHostinger,
+  syncDeleteLeadFromHostinger,
+} from '../services/hostingerSync';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -340,42 +351,50 @@ export function NativeSalesCrmHub({
     } catch {}
   }, [leads]);
 
-  // Background live sync with Hostinger API (uses shared 45s TTL cache + deduplication)
+  // Live real-time sync with Cloud Firestore (bounded singleton listener, zero Hostinger PHP calls)
   useEffect(() => {
     let isMounted = true;
-    const controller = new AbortController();
-    async function loadRemoteLeads() {
-      try {
-        const data = await fetchLiveSyncFromHostinger({ caller: 'SalesCRM', signal: controller.signal });
-        if (data && Array.isArray(data.leads) && data.leads.length > 0 && isMounted) {
-          setLeads(prev => {
-            const map = new Map<string, IntegratedLead>(prev.map(l => [l.id, l]));
-            data.leads!.forEach((rl: IntegratedLead) => {
-              if (rl && rl.id) {
-                const existing = map.get(rl.id);
-                map.set(rl.id, existing ? { ...existing, ...rl } : rl);
-              }
-            });
-            return Array.from(map.values());
-          });
-        }
-      } catch {}
-    }
-    void loadRemoteLeads();
+    const mergeLeads = (remoteLeads: IntegratedLead[]) => {
+      if (!isMounted || !Array.isArray(remoteLeads) || remoteLeads.length === 0) return;
+      setLeads(prev => {
+        const map = new Map<string, IntegratedLead>(prev.map(l => [l.id, l]));
+        remoteLeads.forEach((rl: IntegratedLead) => {
+          if (rl && rl.id) {
+            const existing = map.get(rl.id);
+            map.set(rl.id, existing ? { ...existing, ...rl } : rl);
+          }
+        });
+        return Array.from(map.values());
+      });
+    };
+
+    const unsub = subscribeToLeadsFromFirestore((remoteLeads) => {
+      mergeLeads(remoteLeads as IntegratedLead[]);
+    });
+
+    // Hydrate once from cache if listener hasn't fired yet
+    void fetchLeadsFromFirestore().then((list) => mergeLeads(list as IntegratedLead[])).catch(() => {});
+
     return () => {
       isMounted = false;
-      controller.abort();
+      unsub();
     };
   }, []);
 
-  // Helper to sync lead change to Hostinger backend (invalidates cache cleanly)
+  // Helper to sync lead change to Cloud Firestore (+ optional Hostinger if explicitly enabled)
   const pushLeadSync = async (updatedLead: IntegratedLead) => {
-    await syncLeadToHostinger(updatedLead);
+    await syncLeadToFirestore(updatedLead);
+    if (isHostingerSyncEnabled()) {
+      void syncLeadToHostinger(updatedLead);
+    }
   };
 
-  // Helper to sync lead deletion to Hostinger
+  // Helper to sync lead deletion to Cloud Firestore (+ optional Hostinger if explicitly enabled)
   const pushLeadDelete = async (leadId: string) => {
-    await syncDeleteLeadFromHostinger(leadId);
+    await deleteLeadFromFirestore(leadId);
+    if (isHostingerSyncEnabled()) {
+      void syncDeleteLeadFromHostinger(leadId);
+    }
   };
 
   // 2. Navigation & Filter States
@@ -741,7 +760,10 @@ export function NativeSalesCrmHub({
     }));
 
     setLeads(prev => [...taggedRows, ...prev]);
-    taggedRows.forEach(r => void pushLeadSync(r));
+    void batchSyncLeadsToFirestore(taggedRows);
+    if (isHostingerSyncEnabled()) {
+      taggedRows.forEach(r => void syncLeadToHostinger(r));
+    }
 
     setBannerMsg(`🎉 Successfully imported ${taggedRows.length} leads across ${discoveredSheets.length} sheet(s) into CRM under batch "${finalBatch}"!`);
     setShowExcelModal(false);

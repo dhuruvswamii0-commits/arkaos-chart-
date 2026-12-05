@@ -20,6 +20,7 @@ const DocumentHub = lazy(() => import('./components/DocumentHub').then((m) => ({
 const NativeSalesCrmHub = lazy(() => import('./components/IntegratedHubs').then((m) => ({ default: m.NativeSalesCrmHub })));
 const PerformanceDiagnosticsModal = lazy(() => import('./components/PerformanceDiagnosticsModal'));
 import { 
+  isHostingerSyncEnabled,
   syncPresenceToHostinger, 
   sendHeartbeatToHostinger, 
   syncSessionToHostinger, 
@@ -59,6 +60,18 @@ import {
   syncUserToFirestore,
   deleteUserFromFirestore,
   fetchUsersFromFirestore,
+  fetchWorkFromFirestore,
+  fetchTasksFromFirestore,
+  fetchLeavesFromFirestore,
+  fetchSessionsFromFirestore,
+  syncBreakLogToFirestore,
+  syncCalendarToFirestore,
+  deleteCalendarFromFirestore,
+  fetchCalendarFromFirestore,
+  subscribeToCalendarFromFirestore,
+  syncLeaveBalanceToFirestore,
+  fetchLeaveBalancesFromFirestore,
+  subscribeToLeaveBalancesFromFirestore,
   subscribeToUsersFromFirestore, 
   subscribeToSessionsFromFirestore, 
   subscribeToLeavesFromFirestore, 
@@ -116,6 +129,7 @@ function handleAuthFailure(status: number, data: any) {
 }
 
 async function apiGet<T>(path: string, ttlMs = 30_000): Promise<T> {
+  if (!isHostingerSyncEnabled()) return { items: [] } as unknown as T;
   const token = getStoredToken();
   const res = await managedFetch<T>(`${API_BASE}${path}`, {
     method: 'GET',
@@ -133,6 +147,7 @@ async function apiGet<T>(path: string, ttlMs = 30_000): Promise<T> {
 }
 
 async function apiPost<T>(path: string, body: any): Promise<T> {
+  if (!isHostingerSyncEnabled()) return { ok: true } as unknown as T;
   const token = getStoredToken();
   invalidateRequestCache(path.split('/')[1] || '');
   const res = await managedFetch<T>(`${API_BASE}${path}`, {
@@ -151,6 +166,7 @@ async function apiPost<T>(path: string, body: any): Promise<T> {
 }
 
 async function apiPatch<T>(path: string, body: any): Promise<T> {
+  if (!isHostingerSyncEnabled()) return { ok: true } as unknown as T;
   const token = getStoredToken();
   invalidateRequestCache(path.split('/')[1] || '');
   const res = await managedFetch<T>(`${API_BASE}${path}`, {
@@ -169,6 +185,7 @@ async function apiPatch<T>(path: string, body: any): Promise<T> {
 }
 
 async function apiDelete<T>(path: string): Promise<T> {
+  if (!isHostingerSyncEnabled()) return { ok: true } as unknown as T;
   const token = getStoredToken();
   invalidateRequestCache(path.split('/')[1] || '');
   const res = await managedFetch<T>(`${API_BASE}${path}`, {
@@ -182,7 +199,7 @@ async function apiDelete<T>(path: string): Promise<T> {
   return (res.data ?? ({ ok: res.ok } as unknown as T));
 }
 
-// Single-request hydration using cached Hostinger sync payload (replaces 10 parallel GETs!)
+// Single-request hydration: 100% Firestore in Firebase-only mode, or cached Hostinger sync if explicitly enabled
 async function hydrateFromApi(
   setPeople: React.Dispatch<React.SetStateAction<Person[]>>, 
   setWork: React.Dispatch<React.SetStateAction<WorkItem[]>>, 
@@ -197,7 +214,29 @@ async function hydrateFromApi(
   force = false
 ) {
   try {
-    const remote = await fetchLiveSyncFromHostinger({ force, caller: 'hydrateFromApi' });
+    let remote: any = null;
+    if (isHostingerSyncEnabled()) {
+      remote = await fetchLiveSyncFromHostinger({ force, caller: 'hydrateFromApi' });
+    } else {
+      const [usersArr, workArr, tasksArr, leavesArr, sessionsArr, balancesMap] = await Promise.all([
+        fetchUsersFromFirestore(force),
+        fetchWorkFromFirestore(force),
+        fetchTasksFromFirestore(force),
+        fetchLeavesFromFirestore(force),
+        fetchSessionsFromFirestore(),
+        fetchLeaveBalancesFromFirestore(force),
+      ]);
+      const usersObj: Record<string, any> = {};
+      usersArr.forEach((u: any) => { if (u?.id) usersObj[u.id] = u; });
+      remote = {
+        users: usersObj,
+        work: workArr,
+        tasks: tasksArr,
+        leaves: leavesArr,
+        sessions: sessionsArr,
+        leave_balances: balancesMap,
+      };
+    }
     if (!remote) return;
 
     if (remote.users && typeof remote.users === 'object') {
@@ -276,7 +315,7 @@ async function hydrateFromApi(
         const map = new Map<string, SessionRecord>();
         MIGRATED_SESSIONS.forEach((s) => map.set(s.id, s));
         prev.forEach((s) => map.set(s.id, s));
-        remote.sessions.forEach((s) => map.set(s.id, s));
+        remote.sessions.forEach((s: SessionRecord) => map.set(s.id, s));
         return Array.from(map.values());
       });
     }
@@ -5318,15 +5357,19 @@ function AttendancePage({ actor, people, tasks, leaves, sessions = [], breakLogs
             e.preventDefault();
             setIsSavingLeave(true);
             try {
-              await apiPost('/leaves', {
+              const markedLeave = {
+                id: `leave-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 userId: markLeaveTarget.id,
                 leaveType: leaveModalType,
                 startDate: selectedDate,
                 endDate: selectedDate,
                 reason: leaveModalReason.trim() || `Marked by ${actor.role}`,
-                status: 'Approved',
-                approvedBy: actor.id
-              });
+                status: 'Approved' as const,
+                approvedBy: actor.id,
+                createdAt: new Date().toISOString(),
+              };
+              await syncLeaveToFirestore(markedLeave);
+              await apiPost('/leaves', markedLeave);
               setMarkLeaveTarget(null);
               if (onRefresh) onRefresh();
             } catch (err) {
@@ -6729,17 +6772,30 @@ function ContentCalendarPage({
   const fetchCalendar = useCallback(async () => {
     setLoading(true);
     try {
-      // 1. Reuse shared 45s cached Hostinger sync payload first (avoids redundant GETs on tab switch)
-      const live = await fetchLiveSyncFromHostinger({ caller: 'ContentCalendar' });
-      if (live && Array.isArray(live.calendar) && live.calendar.length > 0) {
-        setItems(live.calendar);
-        try { localStorage.setItem('arka_content_calendar', JSON.stringify(live.calendar)); } catch {}
+      // 1. Primary source: Cloud Firestore bounded cached query
+      const remoteCal = await fetchCalendarFromFirestore();
+      if (Array.isArray(remoteCal) && remoteCal.length > 0) {
+        setItems(remoteCal as ContentCalendarItem[]);
+        try { localStorage.setItem('arka_content_calendar', JSON.stringify(remoteCal)); } catch {}
         setLoading(false);
         return;
       }
     } catch {}
 
-    // 2. Fallback: cached localStorage before trying secondary endpoint
+    // 2. Optional Hostinger fallback (only when Hostinger sync is explicitly enabled)
+    if (isHostingerSyncEnabled()) {
+      try {
+        const live = await fetchLiveSyncFromHostinger({ caller: 'ContentCalendar' });
+        if (live && Array.isArray(live.calendar) && live.calendar.length > 0) {
+          setItems(live.calendar);
+          try { localStorage.setItem('arka_content_calendar', JSON.stringify(live.calendar)); } catch {}
+          setLoading(false);
+          return;
+        }
+      } catch {}
+    }
+
+    // 3. Fallback: cached localStorage
     try {
       const stored = localStorage.getItem('arka_content_calendar');
       if (stored) {
@@ -6752,20 +6808,18 @@ function ContentCalendarPage({
       }
     } catch {}
 
-    // 3. Final fallback: direct content-calendar endpoint (cached 60s via apiGet)
-    try {
-      const res = await apiGet<{ items: ContentCalendarItem[] }>('/content-calendar', 60_000);
-      if (res && Array.isArray(res.items) && res.items.length > 0) {
-        setItems(res.items);
-        try { localStorage.setItem('arka_content_calendar', JSON.stringify(res.items)); } catch {}
-      }
-    } catch {}
-
     setLoading(false);
   }, []);
 
   useEffect(() => {
     void fetchCalendar();
+    const unsub = subscribeToCalendarFromFirestore((remoteCal) => {
+      if (Array.isArray(remoteCal) && remoteCal.length > 0) {
+        setItems(remoteCal as ContentCalendarItem[]);
+        try { localStorage.setItem('arka_content_calendar', JSON.stringify(remoteCal)); } catch {}
+      }
+    });
+    return () => unsub();
   }, [fetchCalendar]);
 
   const handleSelectClient = (c: string) => {
@@ -6861,6 +6915,7 @@ function ContentCalendarPage({
       toast({ title: 'Deliverable Scheduled', description: `${data.contentTheme} scheduled for ${selectedClient}.` });
       apiPost('/content-calendar', fullItem).catch(() => {});
     }
+    void syncCalendarToFirestore(finalSaved);
     void syncCalendarItemToHostinger(finalSaved);
 
     // If assigned to a team member, automatically create an operational task for them!
@@ -6878,8 +6933,14 @@ function ContentCalendarPage({
   };
 
   const handleQuickStatusChange = async (item: ContentCalendarItem, newStatus: ContentCalendarItem['updateStatus']) => {
-    setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, updateStatus: newStatus } : i)));
+    const updated = { ...item, updateStatus: newStatus };
+    setItems((prev) => {
+      const next = prev.map((i) => (i.id === item.id ? updated : i));
+      try { localStorage.setItem('arka_content_calendar', JSON.stringify(next)); } catch {}
+      return next;
+    });
     try {
+      await syncCalendarToFirestore(updated);
       await apiPatch(`/content-calendar/${item.id}`, { updateStatus: newStatus });
       toast({ title: 'Status Updated', description: `${item.contentTheme} is now ${newStatus}.` });
     } catch {
@@ -6895,6 +6956,7 @@ function ContentCalendarPage({
       try { localStorage.setItem('arka_content_calendar', JSON.stringify(next)); } catch {}
       return next;
     });
+    void syncCalendarToFirestore(updated);
     void syncCalendarItemToHostinger(updated);
     toast({ title: '🎬 Shoot Status Updated', description: `"${item.contentTheme}" shoot is now marked as ${newShootStatus}.` });
     try {
@@ -6904,8 +6966,13 @@ function ContentCalendarPage({
 
   const handleDeleteItem = async (id: string) => {
     if (!window.confirm('Are you sure you want to delete this content deliverable?')) return;
-    setItems((prev) => prev.filter((i) => i.id !== id));
+    setItems((prev) => {
+      const next = prev.filter((i) => i.id !== id);
+      try { localStorage.setItem('arka_content_calendar', JSON.stringify(next)); } catch {}
+      return next;
+    });
     try {
+      await deleteCalendarFromFirestore(id);
       await apiDelete(`/content-calendar/${id}`);
       toast({ title: 'Deliverable Deleted', description: 'Item removed from content calendar.' });
     } catch {
@@ -8502,14 +8569,16 @@ function AppRouter() {
           const map = new Map<string, SessionRecord>();
           MIGRATED_SESSIONS.forEach((s) => map.set(s.id, s));
           (prev || []).forEach((s) => map.set(s.id, s));
-          remote.sessions.forEach((s) => map.set(s.id, s));
+          remote.sessions.forEach((s: SessionRecord) => map.set(s.id, s));
           return Array.from(map.values());
         });
       }
     };
 
-    // 1. Single initial cached Hostinger hydration on sign-in
-    void fetchLiveSyncFromHostinger({ caller: 'AppRouter:init', signal: controller.signal }).then(applyHostingerSnapshot);
+    // 1. Optional Hostinger hydration (skipped completely in 100% Firebase mode)
+    if (isHostingerSyncEnabled()) {
+      void fetchLiveSyncFromHostinger({ caller: 'AppRouter:init', signal: controller.signal }).then(applyHostingerSnapshot);
+    }
 
     // 2. Visibility-aware Singleton Heartbeat (every 90s — pauses when tab is hidden)
     const stopHeartbeat = registerSingletonPoller({
@@ -8522,21 +8591,25 @@ function AppRouter() {
         if (!cur?.id) return;
         const pres = cur.presence || 'Online';
         void syncPresenceToFirestore(cur.id, pres, cur.loginAt || undefined);
-        void sendHeartbeatToHostinger(cur.id, pres, cur.name, cur.role);
+        if (isHostingerSyncEnabled()) {
+          void sendHeartbeatToHostinger(cur.id, pres, cur.name, cur.role);
+        }
       }
     });
 
-    // 3. Slow Visibility-Aware Reconciliation (every 5 minutes) for Hostinger-only metadata (leave_balances, calendar)
-    const stopReconcile = registerSingletonPoller({
-      key: 'app:hostinger-reconcile',
-      component: 'AppRouter',
-      intervalMs: 300_000,
-      pauseWhenHidden: true,
-      task: async () => {
-        const remote = await fetchLiveSyncFromHostinger({ force: true, caller: 'AppRouter:reconcile', signal: controller.signal });
-        applyHostingerSnapshot(remote);
-      }
-    });
+    // 3. Optional slow Hostinger reconciliation (skipped completely in 100% Firebase mode)
+    const stopReconcile = isHostingerSyncEnabled()
+      ? registerSingletonPoller({
+          key: 'app:hostinger-reconcile',
+          component: 'AppRouter',
+          intervalMs: 300_000,
+          pauseWhenHidden: true,
+          task: async () => {
+            const remote = await fetchLiveSyncFromHostinger({ force: true, caller: 'AppRouter:reconcile', signal: controller.signal });
+            applyHostingerSnapshot(remote);
+          }
+        })
+      : () => {};
 
     // 4. Bounded Singleton Firestore Real-Time Listeners (instant cross-device sync, zero Hostinger load!)
     const unsubUsers = subscribeToUsersFromFirestore((remoteUsers) => {
@@ -8603,6 +8676,12 @@ function AppRouter() {
       });
     });
 
+    const unsubLeaveBalances = subscribeToLeaveBalancesFromFirestore((remoteBalances) => {
+      if (remoteBalances && Object.keys(remoteBalances).length > 0) {
+        setLeaveBalances((prev) => ({ ...prev, ...remoteBalances }));
+      }
+    });
+
     return () => {
       controller.abort();
       stopHeartbeat();
@@ -8612,6 +8691,7 @@ function AppRouter() {
       unsubTasks();
       unsubWork();
       unsubLeaves();
+      unsubLeaveBalances();
     };
   }, [signedIn, actorId]);
 
@@ -8977,6 +9057,7 @@ function AppRouter() {
         });
 
         // Background logging
+        void syncBreakLogToFirestore(newLog);
         apiPost('/break-logs', newLog).catch(() => {});
         apiPost('/activities', {
           workId: 'system',
@@ -9013,7 +9094,9 @@ function AppRouter() {
           const elapsedMinutes = Math.min(slotLimit, rawElapsed);
 
           if (targetLogId) {
+            const endedLog = { ...(openLog || { id: targetLogId, userId: actor.id, type: prevPresence, startAt: startIso, date: TODAY }), endAt: nowIso, durationMinutes: elapsedMinutes };
             setBreakLogs((prev) => prev.map((b) => b.id === targetLogId ? { ...b, endAt: nowIso, durationMinutes: elapsedMinutes } : b));
+            void syncBreakLogToFirestore(endedLog);
             apiPatch(`/break-logs/${targetLogId}`, { endAt: nowIso, durationMinutes: elapsedMinutes }).catch(() => {});
           }
 
@@ -9588,6 +9671,7 @@ function AppRouter() {
       [balance.userId]: enriched
     }));
     saveStoredLeaveBalance(enriched);
+    void syncLeaveBalanceToFirestore(enriched);
     void syncLeaveBalanceToHostinger(enriched);
     toast({
       title: 'Leave Quota Updated',
@@ -9917,8 +10001,8 @@ function AppRouter() {
       }
     }
 
-    // 5. Server-side verification: Hostinger direct login endpoint (handles server-stored custom passwords safely without exposing passwords in GET)
-    if (!authenticatedUser) {
+    // 5. Optional Hostinger server-side verification (only runs if Hostinger sync is explicitly enabled)
+    if (!authenticatedUser && isHostingerSyncEnabled()) {
       try {
         const hostingerUrl = typeof window !== 'undefined'
           ? (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'

@@ -3,7 +3,7 @@ import { Card, CardHeader, CardTitle, CardContent } from "./ui/card";
 import { Button } from "./ui/button";
 import { Upload, FileText } from "lucide-react";
 import type { Person, WorkTask } from "../App";
-import { managedFetch } from "../services/requestManager";
+import { fetchDocumentsFromFirestore, syncDocumentToFirestore } from "../services/firebase";
 
 interface DocumentItem {
   id: string;
@@ -21,62 +21,51 @@ export function DocumentHub({ currentUser, allPeople, tasks }: { currentUser: Pe
   const [selectedTaskId, setSelectedTaskId] = useState<string>("");
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchDocuments(controller.signal);
-    return () => controller.abort();
-  }, []);
-
-  const fetchDocuments = async (signal?: AbortSignal) => {
-    try {
-      const token = localStorage.getItem("arka_token") || sessionStorage.getItem("arka_token") || "";
-      const res = await managedFetch<{ items?: DocumentItem[] }>("/api/assets/documents", {
-        method: "GET",
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        ttlMs: 60_000,
-        timeoutMs: 6000,
-        maxRetries: 0,
-        caller: "DocumentHub",
-        signal
+    let active = true;
+    void fetchDocumentsFromFirestore()
+      .then((items) => {
+        if (active && Array.isArray(items)) {
+          setDocuments(items as DocumentItem[]);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoading(false);
       });
-      if (res.ok && res.data) {
-        setDocuments(res.data.items || []);
-      }
-    } catch {
-      // Keep empty list gracefully
-    } finally {
-      setLoading(false);
-    }
-  };
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
+    const file = e.target.files[0];
+    if (file.size > 750 * 1024) {
+      alert("Please choose a file under 750 KB for direct Firestore storage (or paste a Google Drive link in task notes).");
+      return;
+    }
     setUploading(true);
 
-    const formData = new FormData();
-    formData.append("file", e.target.files[0]);
-    if (selectedTaskId) {
-      formData.append("taskId", selectedTaskId);
-    }
-
     try {
-      const token = localStorage.getItem("token") || "mock-token";
-      const res = await fetch("/api/assets/upload", {
-        method: "POST",
-        headers: { "Authorization": `Bearer ${token}` },
-        body: formData
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
       });
-      const data = await res.json();
-      if (data.file) {
-        setDocuments(prev => [{
-          id: data.file.id,
-          filename: data.file.filename,
-          url: data.file.url,
-          uploadedBy: currentUser.id,
-          taskId: selectedTaskId || null,
-          createdAt: new Date().toISOString()
-        }, ...prev]);
-        setSelectedTaskId(""); // Reset task selection
-      }
+
+      const newDoc: DocumentItem = {
+        id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        filename: file.name,
+        url: dataUrl,
+        uploadedBy: currentUser.id,
+        taskId: selectedTaskId || null,
+        createdAt: new Date().toISOString()
+      };
+
+      await syncDocumentToFirestore(newDoc);
+      setDocuments((prev) => [newDoc, ...prev]);
+      setSelectedTaskId("");
     } catch (err) {
       console.error("Upload failed", err);
     } finally {

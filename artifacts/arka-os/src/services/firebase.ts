@@ -600,6 +600,177 @@ export async function fetchActivitiesFromFirestore(maxCount = 50): Promise<any[]
   return cachedGetDocs(`activities:${maxCount}`, 'activities', q, 60_000, 'fetchActivities');
 }
 
+// ======================== FIRESTORE SALES CRM LEADS ========================
+export async function syncLeadToFirestore(lead: any): Promise<void> {
+  try {
+    if (!lead?.id) return;
+    const leadDocRef = doc(db, 'leads', String(lead.id));
+    await setDoc(leadDocRef, { ...sanitizeForFirestore(lead), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache('leads');
+    perfMonitor.recordFirestoreWrite('leads', 'syncLead');
+  } catch (err) {
+    console.warn('Firestore syncLead warning:', err);
+  }
+}
+
+export async function batchSyncLeadsToFirestore(leads: any[]): Promise<void> {
+  if (!Array.isArray(leads) || leads.length === 0) return;
+  const nowIso = new Date().toISOString();
+  const ops = leads
+    .filter((l) => l && l.id)
+    .map((l) => ({
+      collectionName: 'leads',
+      id: String(l.id),
+      data: { ...l, updatedAt: nowIso },
+    }));
+  await batchWriteToFirestore(ops);
+  invalidateFirestoreReadCache('leads');
+}
+
+export async function deleteLeadFromFirestore(leadId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'leads', String(leadId)));
+    invalidateFirestoreReadCache('leads');
+    perfMonitor.recordFirestoreDelete('leads', 'deleteLead');
+  } catch (err) {
+    console.warn('Firestore deleteLead warning:', err);
+  }
+}
+
+export async function fetchLeadsFromFirestore(force = false): Promise<any[]> {
+  if (force) invalidateFirestoreReadCache('leads');
+  const q = query(collection(db, 'leads'), limit(500));
+  return cachedGetDocs('leads:bounded', 'leads', q, force ? 0 : 45_000, 'fetchLeads');
+}
+
+export function subscribeToLeadsFromFirestore(onUpdate: (leads: any[]) => void): Unsubscribe {
+  try {
+    const q = query(collection(db, 'leads'), limit(500));
+    return subscribeSingleton('singleton:leads', 'leads', q, onUpdate, 'SalesCRM');
+  } catch (err) {
+    console.warn('Realtime Firestore leads subscription error:', err);
+    return () => {};
+  }
+}
+
+// ======================== FIRESTORE CONTENT CALENDAR ========================
+export async function syncCalendarToFirestore(item: any): Promise<void> {
+  try {
+    if (!item?.id) return;
+    const calDocRef = doc(db, 'calendar', String(item.id));
+    await setDoc(calDocRef, { ...sanitizeForFirestore(item), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache('calendar');
+    perfMonitor.recordFirestoreWrite('calendar', 'syncCalendar');
+  } catch (err) {
+    console.warn('Firestore syncCalendar warning:', err);
+  }
+}
+
+export async function deleteCalendarFromFirestore(itemId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'calendar', String(itemId)));
+    invalidateFirestoreReadCache('calendar');
+    perfMonitor.recordFirestoreDelete('calendar', 'deleteCalendar');
+  } catch (err) {
+    console.warn('Firestore deleteCalendar warning:', err);
+  }
+}
+
+export async function fetchCalendarFromFirestore(force = false): Promise<any[]> {
+  if (force) invalidateFirestoreReadCache('calendar');
+  const q = query(collection(db, 'calendar'), limit(300));
+  return cachedGetDocs('calendar:bounded', 'calendar', q, force ? 0 : 45_000, 'fetchCalendar');
+}
+
+export function subscribeToCalendarFromFirestore(onUpdate: (items: any[]) => void): Unsubscribe {
+  try {
+    const q = query(collection(db, 'calendar'), limit(300));
+    return subscribeSingleton('singleton:calendar', 'calendar', q, onUpdate, 'ContentCalendar');
+  } catch (err) {
+    console.warn('Realtime Firestore calendar subscription error:', err);
+    return () => {};
+  }
+}
+
+// ======================== FIRESTORE LEAVE BALANCES ========================
+export async function syncLeaveBalanceToFirestore(balance: any): Promise<void> {
+  try {
+    if (!balance?.userId) return;
+    const balDocRef = doc(db, 'leave_balances', String(balance.userId));
+    await setDoc(balDocRef, { ...sanitizeForFirestore(balance), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache('leave_balances');
+    perfMonitor.recordFirestoreWrite('leave_balances', 'syncLeaveBalance');
+  } catch (err) {
+    console.warn('Firestore syncLeaveBalance warning:', err);
+  }
+}
+
+export async function fetchLeaveBalancesFromFirestore(force = false): Promise<Record<string, any>> {
+  if (force) invalidateFirestoreReadCache('leave_balances');
+  const q = query(collection(db, 'leave_balances'), limit(100));
+  const list = await cachedGetDocs('leave_balances:bounded', 'leave_balances', q, force ? 0 : 60_000, 'fetchLeaveBalances');
+  const map: Record<string, any> = {};
+  list.forEach((b: any) => {
+    const key = b.userId || b.id;
+    if (key) map[key] = b;
+  });
+  return map;
+}
+
+export function subscribeToLeaveBalancesFromFirestore(
+  onUpdate: (balances: Record<string, any>) => void
+): Unsubscribe {
+  try {
+    const q = query(collection(db, 'leave_balances'), limit(100));
+    return subscribeSingleton(
+      'singleton:leave_balances',
+      'leave_balances',
+      q,
+      (list: any[]) => {
+        const map: Record<string, any> = {};
+        list.forEach((b: any) => {
+          const key = b.userId || b.id;
+          if (key) map[key] = b;
+        });
+        onUpdate(map);
+      },
+      'AppRouter'
+    );
+  } catch (err) {
+    console.warn('Realtime Firestore leave_balances subscription error:', err);
+    return () => {};
+  }
+}
+
+// ======================== FIRESTORE DOCUMENTS ========================
+export async function syncDocumentToFirestore(docItem: any): Promise<void> {
+  try {
+    if (!docItem?.id) return;
+    const ref = doc(db, 'documents', String(docItem.id));
+    await setDoc(ref, { ...sanitizeForFirestore(docItem), updatedAt: new Date().toISOString() }, { merge: true });
+    invalidateFirestoreReadCache('documents');
+    perfMonitor.recordFirestoreWrite('documents', 'syncDocument');
+  } catch (err) {
+    console.warn('Firestore syncDocument warning:', err);
+  }
+}
+
+export async function deleteDocumentFromFirestore(docId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'documents', String(docId)));
+    invalidateFirestoreReadCache('documents');
+    perfMonitor.recordFirestoreDelete('documents', 'deleteDocument');
+  } catch (err) {
+    console.warn('Firestore deleteDocument warning:', err);
+  }
+}
+
+export async function fetchDocumentsFromFirestore(force = false): Promise<any[]> {
+  if (force) invalidateFirestoreReadCache('documents');
+  const q = query(collection(db, 'documents'), limit(100));
+  return cachedGetDocs('documents:bounded', 'documents', q, force ? 0 : 60_000, 'fetchDocuments');
+}
+
 // ======================== SEEDING ALL MIGRATED DATA (BATCHED) ========================
 export async function seedAllMigratedDataToFirestore(
   people: any[],

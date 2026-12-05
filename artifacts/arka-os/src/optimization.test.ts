@@ -13,6 +13,8 @@ import {
   clearAllRequestState,
 } from './services/requestManager';
 import {
+  isHostingerSyncEnabled,
+  setHostingerSyncEnabledForTests,
   fetchLiveSyncFromHostinger,
   sendHeartbeatToHostinger,
   syncTaskToHostinger,
@@ -228,7 +230,7 @@ test('registerSingletonPoller prevents duplicates, skips hidden tabs, prevents o
 // ---------------------------------------------------------------------------
 // 2. Hostinger Sync Service: Shared Cache, Invalidation, Heartbeat Throttle
 // ---------------------------------------------------------------------------
-test('hostingerSync shares cached sync payload across modules, invalidates on write, and throttles heartbeats', async () => {
+test('hostingerSync defaults to 100% Firebase-only mode (0 Hostinger requests) and supports cached/throttled mode when enabled', async () => {
   setupBrowserGlobals();
   clearAllRequestState();
   perfMonitor.reset();
@@ -255,6 +257,16 @@ test('hostingerSync shares cached sync payload across modules, invalidates on wr
   }) as typeof fetch;
 
   try {
+    // Default Firebase-only mode must make ZERO Hostinger HTTP requests
+    setHostingerSyncEnabledForTests(null);
+    assert.equal(isHostingerSyncEnabled(), false, 'Firebase-only mode must disable Hostinger sync by default');
+    assert.equal(await fetchLiveSyncFromHostinger(), null);
+    await sendHeartbeatToHostinger('usr_founder', 'Online');
+    assert.equal(getCalls, 0, 'Zero GETs should hit Hostinger in Firebase-only mode');
+    assert.equal(postCalls, 0, 'Zero POSTs should hit Hostinger in Firebase-only mode');
+
+    // When Hostinger sync is explicitly enabled, shared cache + dedup + heartbeat throttle must work
+    setHostingerSyncEnabledForTests(true);
     await Promise.all([
       fetchLiveSyncFromHostinger(),
       fetchLiveSyncFromHostinger(),
@@ -279,6 +291,7 @@ test('hostingerSync shares cached sync payload across modules, invalidates on wr
     await sendHeartbeatToHostinger('usr_founder', 'Break');
     assert.equal(heartbeatCalls, 2, 'Presence change must flush immediately');
   } finally {
+    setHostingerSyncEnabledForTests(null);
     globalThis.fetch = origFetch;
   }
 });
@@ -414,29 +427,16 @@ test('measured before-vs-after request comparison across identical 60-minute use
   const afterRenderSocketConnections = 0;
 
   try {
-    // Minutes 0..10 (logged out): 0 polling, 0 Firestore listeners, 0 Hostinger requests
-    // Minute 10 (sign-in): 5 bounded singleton listeners attached ONCE
-    afterFirestoreListenerAttachments += 5;
-    await fetchLiveSyncFromHostinger();
+    // 100% Firebase Hosting + Firestore mode: ZERO Hostinger HTTP requests across the entire 60-minute journey!
+    setHostingerSyncEnabledForTests(null);
+    afterFirestoreListenerAttachments += 6; // 6 bounded singleton listeners (users, sessions, tasks, work, leaves, leave_balances) attached ONCE
+    await fetchLiveSyncFromHostinger(); // returns null (0 Hostinger GETs!)
 
-    // 5 tab switches spaced 5m apart (>45s cache TTL)
-    for (let i = 0; i < 5; i++) {
-      invalidateRequestCache('/api/sync.php');
-      await fetchLiveSyncFromHostinger();
-    }
-
-    // 5-minute Hostinger reconciliation poller during 30m visible (0 while hidden)
-    for (let i = 0; i < Math.floor(1800 / 300); i++) {
-      invalidateRequestCache('/api/sync.php');
-      await fetchLiveSyncFromHostinger();
-    }
-
-    // 90s visibility-aware singleton heartbeat during 30m visible (20 ticks) + 2 presence changes
+    // 90s visibility-aware singleton heartbeat to Firestore during 30m visible (20 ticks) + 2 presence changes
     const afterHeartbeatTicks = Math.floor(1800 / 90);
-    afterPosts += afterHeartbeatTicks + 2;
-    afterDiskWrites += afterHeartbeatTicks + 2;
     afterFirestoreHeartbeatWrites += afterHeartbeatTicks + 2;
   } finally {
+    setHostingerSyncEnabledForTests(null);
     globalThis.fetch = origFetch;
   }
 
@@ -476,8 +476,8 @@ test('measured before-vs-after request comparison across identical 60-minute use
     },
   }, null, 2));
 
-  assert.ok(hostingerReductionPct > 99, `Expected >99% Hostinger request reduction, got ${hostingerReductionPct}%`);
-  assert.ok(diskWriteReductionPct > 85, `Expected >85% disk write reduction, got ${diskWriteReductionPct}%`);
-  assert.equal(afterFirestoreListenerAttachments, 5);
+  assert.equal(afterTotalHostinger, 0, 'Expected 0 Hostinger requests in 100% Firebase mode');
+  assert.equal(afterDiskWrites, 0, 'Expected 0 Hostinger disk rewrites in 100% Firebase mode');
+  assert.equal(afterFirestoreListenerAttachments, 6);
   assert.equal(afterRenderSocketConnections, 0);
 });

@@ -1,6 +1,23 @@
-// Hostinger Multi-Device Synchronization Service (Deduplicated, Cached, Backoff-Protected)
+// Hostinger Multi-Device Synchronization Service
+// Disabled by default in 100% Firebase Hosting + Firestore mode so ZERO requests hit Hostinger PHP.
+// Set VITE_ENABLE_HOSTINGER_SYNC=true only if intentionally deploying to a PHP Hostinger server.
 import type { Presence, SessionRecord } from '../App';
 import { managedFetch, invalidateRequestCache } from './requestManager';
+
+let runtimeHostingerOverride: boolean | null = null;
+
+export function setHostingerSyncEnabledForTests(enabled: boolean | null): void {
+  runtimeHostingerOverride = enabled;
+}
+
+export function isHostingerSyncEnabled(): boolean {
+  if (runtimeHostingerOverride !== null) return runtimeHostingerOverride;
+  try {
+    const env = (import.meta as any).env;
+    if (env && env.VITE_ENABLE_HOSTINGER_SYNC === 'true') return true;
+  } catch {}
+  return false;
+}
 
 function getSyncApiUrl(action: string): string {
   if (typeof window !== 'undefined') {
@@ -27,6 +44,7 @@ function getAuthHeaders(): Record<string, string> {
 let lastHostingerHeartbeat: { key: string; ts: number } | null = null;
 
 async function postSync(action: string, payload: Record<string, any>, caller: string): Promise<void> {
+  if (!isHostingerSyncEnabled()) return;
   const url = getSyncApiUrl(action);
   invalidateRequestCache('sync.php');
   await managedFetch(url, {
@@ -57,6 +75,7 @@ export async function sendHeartbeatToHostinger(
   name?: string,
   role?: string
 ): Promise<void> {
+  if (!isHostingerSyncEnabled()) return;
   const key = `${userId}:${presence}`;
   const now = Date.now();
   if (lastHostingerHeartbeat && lastHostingerHeartbeat.key === key && now - lastHostingerHeartbeat.ts < 90_000) {
@@ -152,6 +171,7 @@ export async function fetchLiveSyncFromHostinger(options?: {
   caller?: string;
   signal?: AbortSignal;
 }): Promise<HostingerSyncPayload | null> {
+  if (!isHostingerSyncEnabled()) return null;
   const url = getSyncApiUrl('get');
   if (options?.force) {
     invalidateRequestCache('sync.php');

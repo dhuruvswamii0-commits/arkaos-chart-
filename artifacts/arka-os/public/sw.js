@@ -1,4 +1,4 @@
-const CACHE_NAME = 'arka-os-v5-firebase';
+const CACHE_NAME = 'arka-os-v6-firebase';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

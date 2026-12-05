@@ -2,6 +2,9 @@ import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, type Auth } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   collection,
   doc,
   setDoc,
@@ -59,7 +62,24 @@ try {
 
 export const firebaseApp = app;
 export const auth: Auth = getAuth(app);
-export const db: Firestore = getFirestore(app);
+
+// Multi-tab persistent IndexedDB cache: shares Firestore cache across tabs,
+// cuts repeat reads by serving unchanged docs locally, and queues writes during brief network drops.
+let firestoreInstance: Firestore;
+try {
+  if (typeof window !== 'undefined' && 'indexedDB' in window) {
+    firestoreInstance = initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    });
+  } else {
+    firestoreInstance = getFirestore(app);
+  }
+} catch {
+  firestoreInstance = getFirestore(app);
+}
+export const db: Firestore = firestoreInstance;
 
 // Optional Firebase App Check initialization (activated only when site key env var is set)
 // Keeps existing requests working seamlessly until reCAPTCHA v3 is configured in Firebase Console.

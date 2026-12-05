@@ -1,22 +1,19 @@
-const CACHE_NAME = 'arka-os-v4';
+const CACHE_NAME = 'arka-os-v5-firebase';
 
-self.addEventListener('install', (event) => {
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys.map((key) => caches.delete(key))
-      );
-    }).then(() => self.clients.claim())
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .then(() => self.clients.claim())
   );
 });
 
+// Pure network pass-through so users always receive the latest Firebase Hosting build
 self.addEventListener('fetch', (event) => {
-  // Network first for all requests
-  event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
-  );
+  if (event.request.method !== 'GET') return;
+  event.respondWith(fetch(event.request));
 });

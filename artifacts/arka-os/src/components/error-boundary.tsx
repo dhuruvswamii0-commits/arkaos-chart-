@@ -37,10 +37,33 @@ function toError(value: unknown): Error {
 }
 
 function DefaultFallback({ error, resetError }: ErrorFallbackProps) {
-  const handleClearSession = () => {
+  const handleHardReload = async () => {
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+    } catch {}
+    resetError();
+    window.location.reload();
+  };
+
+  const handleClearSession = async () => {
     try {
       localStorage.clear();
       sessionStorage.clear();
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
     } catch {}
     window.location.href = '/';
   };
@@ -78,14 +101,14 @@ function DefaultFallback({ error, resetError }: ErrorFallbackProps) {
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"
-            onClick={resetError}
+            onClick={() => void handleHardReload()}
             className="rounded-xl bg-gray-900 px-5 py-2.5 text-xs font-bold text-white hover:bg-gray-700 transition cursor-pointer"
           >
             Try again
           </button>
           <button
             type="button"
-            onClick={handleClearSession}
+            onClick={() => void handleClearSession()}
             className="rounded-xl bg-[#f8c329] px-5 py-2.5 text-xs font-bold text-black hover:bg-amber-400 transition cursor-pointer shadow-xs"
           >
             Clear Session & Re-login

@@ -437,7 +437,7 @@ export function getDeletedEmployeeIds(): string[] {
     const raw = localStorage.getItem('arka_deleted_employee_ids');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
   } catch {
     return [];
   }
@@ -468,7 +468,7 @@ function getStoredCustomEmployees(): Person[] {
     const raw = localStorage.getItem('arka_custom_employees');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((w) => w && typeof w === 'object' && w.id) : [];
   } catch {
     return [];
   }
@@ -495,7 +495,7 @@ export function getDeletedTaskIds(): string[] {
     const raw = localStorage.getItem('arka_deleted_task_ids');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
   } catch {
     return [];
   }
@@ -552,7 +552,7 @@ export function getDeletedWorkIds(): string[] {
     const raw = localStorage.getItem('arka_deleted_work_ids');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
   } catch {
     return [];
   }
@@ -573,7 +573,7 @@ function getStoredCustomWork(): WorkItem[] {
     const raw = localStorage.getItem('arka_custom_work');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((w) => w && typeof w === 'object' && w.id) : [];
   } catch {
     return [];
   }
@@ -600,7 +600,7 @@ export function getDeletedLeaveIds(): string[] {
     const raw = localStorage.getItem('arka_deleted_leave_ids');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
   } catch {
     return [];
   }
@@ -621,7 +621,7 @@ function getStoredCustomLeaves(): LeaveRequest[] {
     const raw = localStorage.getItem('arka_custom_leaves');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((w) => w && typeof w === 'object' && w.id) : [];
   } catch {
     return [];
   }
@@ -697,7 +697,7 @@ function getStoredCustomTasks(): WorkTask[] {
     const raw = localStorage.getItem('arka_custom_tasks');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((w) => w && typeof w === 'object' && w.id) : [];
   } catch {
     return [];
   }
@@ -791,7 +791,7 @@ export function getStoredSessions(): SessionRecord[] {
     const raw = localStorage.getItem('arka_sessions');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((w) => w && typeof w === 'object' && w.id) : [];
   } catch {
     return [];
   }
@@ -8956,11 +8956,11 @@ function AppRouter() {
   const selectedId = location.startsWith('/work/') ? location.split('/')[2] : null;
   const selected = useMemo(() => {
     if (!selectedId) return null;
-    const directWork = work.find((item) => item.id === selectedId);
+    const directWork = (work || []).find((item) => item && item.id === selectedId);
     if (directWork) return directWork;
-    const matchingTask = tasks.find((t) => t.id === selectedId || t.workId === selectedId);
+    const matchingTask = (tasks || []).find((t) => t && (t.id === selectedId || t.workId === selectedId));
     if (matchingTask) {
-      const parentWork = work.find((w) => w.id === matchingTask.workId);
+      const parentWork = (work || []).find((w) => w && w.id === matchingTask.workId);
       if (parentWork) return parentWork;
       return {
         id: matchingTask.workId || selectedId,
@@ -8980,20 +8980,24 @@ function AppRouter() {
     return null;
   }, [selectedId, work, tasks]);
   const scopeWork = useMemo(() => {
-    if (!actor) return work;
-    if (actor.role === 'Founder' || actor.role === 'HR Manager') return work;
+    const safeWorkList = (work || []).filter(Boolean);
+    const safeTaskList = (tasks || []).filter(Boolean);
+    if (!actor) return safeWorkList;
+    if (actor.role === 'Founder' || actor.role === 'HR Manager') return safeWorkList;
     return actor.role === 'Manager' 
-      ? work.filter((item) => item.id === 'work-general' || item.managerId === actor.id || tasks.some((task) => task.workId === item.id && person(task.assigneeId).managerId === actor.id)) 
-      : work.filter((item) => item.id === 'work-general' || tasks.some((task) => task.workId === item.id && task.assigneeId === actor.id) || item.directAssigneeId === actor.id);
+      ? safeWorkList.filter((item) => item.id === 'work-general' || item.managerId === actor.id || safeTaskList.some((task) => task?.workId === item.id && person(task.assigneeId).managerId === actor.id)) 
+      : safeWorkList.filter((item) => item.id === 'work-general' || safeTaskList.some((task) => task?.workId === item.id && task.assigneeId === actor.id) || item.directAssigneeId === actor.id);
   }, [actor, work, tasks]);
-  const scopePeople = !actor ? runtimePeople : (actor.role === 'Founder' || actor.role === 'HR Manager') ? runtimePeople : actor.role === 'Manager' ? runtimePeople.filter((item) => item.id === actor.id || item.managerId === actor.id) : [actor];
+  const scopePeople = !actor ? runtimePeople : (actor.role === 'Founder' || actor.role === 'HR Manager') ? runtimePeople : actor.role === 'Manager' ? runtimePeople.filter((item) => item && (item.id === actor.id || item.managerId === actor.id)) : [actor];
   const scopeTasks = useMemo(() => {
-    if (!actor) return tasks;
-    if (actor.role === 'Founder' || actor.role === 'HR Manager') return tasks;
+    const safeTaskList = (tasks || []).filter(Boolean);
+    const safeWorkList = (work || []).filter(Boolean);
+    if (!actor) return safeTaskList;
+    if (actor.role === 'Founder' || actor.role === 'HR Manager') return safeTaskList;
     if (actor.role === 'Manager') {
-      return tasks.filter((task) => {
+      return safeTaskList.filter((task) => {
         const assignee = person(task.assigneeId);
-        const parentWork = work.find((w) => w.id === task.workId);
+        const parentWork = safeWorkList.find((w) => w.id === task.workId);
         return (
           task.assigneeId === actor.id ||
           (task as any).assignedBy === actor.id ||
@@ -9004,7 +9008,7 @@ function AppRouter() {
       });
     }
     // Team member strictly only sees tasks assigned to themselves
-    return tasks.filter((task) => task.assigneeId === actor.id);
+    return safeTaskList.filter((task) => task.assigneeId === actor.id);
   }, [actor, tasks, work]);
 
   const updatePresence = async (presence: Presence, isAuto = false) => {

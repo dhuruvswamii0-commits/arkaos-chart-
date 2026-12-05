@@ -65,6 +65,8 @@ import {
   fetchLeavesFromFirestore,
   fetchSessionsFromFirestore,
   syncBreakLogToFirestore,
+  syncActivityToFirestore,
+  syncRecordToFirestore,
   syncCalendarToFirestore,
   deleteCalendarFromFirestore,
   fetchCalendarFromFirestore,
@@ -1039,7 +1041,8 @@ export function getAssignablePeople(people: Person[], role?: Role) {
 }
 
 export function isTaskManagedByManager(task: WorkTask, workList: WorkItem[]): boolean {
-  const parentWork = workList.find((w) => w.id === task.workId);
+  if (!task) return false;
+  const parentWork = (workList || []).find((w) => w && w.id === task.workId);
   const assignee = person(task.assigneeId);
   const managerId = parentWork?.managerId || assignee?.managerId;
   if (!managerId) return false;
@@ -1048,7 +1051,8 @@ export function isTaskManagedByManager(task: WorkTask, workList: WorkItem[]): bo
 }
 
 export function getTaskManager(task: WorkTask, workList: WorkItem[]): Person | null {
-  const parentWork = workList.find((w) => w.id === task.workId);
+  if (!task) return null;
+  const parentWork = (workList || []).find((w) => w && w.id === task.workId);
   const assignee = person(task.assigneeId);
   const mId = parentWork?.managerId || assignee?.managerId;
   if (!mId) return null;
@@ -1057,11 +1061,11 @@ export function getTaskManager(task: WorkTask, workList: WorkItem[]): Person | n
 }
 
 export function isTaskPendingManagerReview(task: WorkTask, workList: WorkItem[], managerId?: string): boolean {
-  if (task.stage !== 'Review') return false;
+  if (!task || task.stage !== 'Review') return false;
   if (!isTaskManagedByManager(task, workList)) return false;
   if (task.submittedAt?.startsWith('Manager Approved')) return false;
   if (managerId) {
-    const parentWork = workList.find((w) => w.id === task.workId);
+    const parentWork = (workList || []).find((w) => w && w.id === task.workId);
     const assignee = person(task.assigneeId);
     const mId = parentWork?.managerId || assignee?.managerId;
     return mId === managerId;
@@ -3112,10 +3116,10 @@ function WorkDetail({ actor, item, tasks, activities, comments, onBack, onOpen, 
   const [comment, setComment] = useState('');
   const [taskOpen, setTaskOpen] = useState(false);
   const [activityLimit, setActivityLimit] = useState(25);
-  const relatedTasks = useMemo(() => tasks.filter((task) => task.workId === item.id && (actor.role !== 'Team member' || task.assigneeId === actor.id)), [tasks, item.id, actor.role, actor.id]);
-  const workActivities = useMemo(() => activities.filter((entry) => entry.workId === item.id), [activities, item.id]);
+  const relatedTasks = useMemo(() => (tasks || []).filter((task) => task && task.workId === item.id && (actor.role !== 'Team member' || task.assigneeId === actor.id)), [tasks, item.id, actor.role, actor.id]);
+  const workActivities = useMemo(() => (activities || []).filter((entry) => entry && entry.workId === item.id), [activities, item.id]);
   const canManage = actor.role === 'Founder' || actor.role === 'Manager' || item.directAssigneeId === actor.id || item.managerId === actor.id || item.founderId === actor.id || actor.role === 'HR Manager' || !actor.managerId || actor.role === 'Team member';
-  return <><div className="mb-5 flex items-center justify-between"><button onClick={onBack} className="inline-flex items-center gap-2 text-sm font-semibold text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"><ArrowLeft className="size-4" />Back</button>{actor.role === 'Founder' && onDeleteWork && <button type="button" onClick={() => { if (window.confirm(`Are you sure you want to permanently delete "${item.title}" and all its tasks?`)) onDeleteWork(item.id); }} className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100 hover:border-red-300 transition"><Trash2 className="size-3.5" />Delete Work Initiative</button>}</div><SectionTitle eyebrow="Work detail" title={item.title} description={item.description || undefined} action={<Badge className={stageTone[item.stage]}>{item.stage}</Badge>} /><div className="grid gap-6 xl:grid-cols-[1.4fr_0.6fr]"><div className="space-y-6"><Card><div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-4"><Info label="Client" value={item.client || 'Internal'} /><Info label="Work type" value={item.workType} /><Info label="Deadline" value={formatDate(item.dueDate)} valueClass={isOverdue(item.dueDate) ? 'text-red-700' : ''} /><Info label="Manager" value={item.managerId ? person(item.managerId).name : item.directAssigneeId ? `Direct · ${person(item.directAssigneeId).name}` : 'Unassigned'} /></div><div className="border-t border-[hsl(var(--border))] px-5 py-4"><div className="mb-2 flex justify-between text-xs font-bold"><span>Overall progress</span><span>{item.progress}%</span></div><div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-[#f8c329]" style={{ width: `${item.progress}%` }} /></div></div></Card><Card><div className="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4"><div><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Work hierarchy</div><h2 className="mt-1 text-lg font-black">Tasks and execution</h2></div>{canManage && <Button onClick={() => setTaskOpen(true)}><Plus className="size-4" />{actor.role === 'Team member' ? 'Add my task' : 'Assign task'}</Button>}</div><div>{relatedTasks.map((task) => <TaskRow key={task.id} actor={actor} task={task} parentWork={item} onOpen={() => onOpen(item.id)} onUpdate={onUpdateTask} onStartTimer={onStartTimer} onDelete={onDeleteTask} />)}{relatedTasks.length === 0 && <p className="p-8 text-center text-sm text-[hsl(var(--muted-foreground))]">No tasks assigned to you for this work item.</p>}</div></Card><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Conversation</div><h2 className="mt-1 text-lg font-black">Comments</h2></div><div className="divide-y divide-[hsl(var(--border))]">{comments.filter((entry) => entry.workId === item.id).map((entry) => <div key={entry.id} className="px-5 py-4"><div className="text-sm font-bold">{person(entry.authorId).name} <span className="ml-2 text-xs font-normal text-[hsl(var(--muted-foreground))]">{entry.createdAt}</span></div><p className="mt-1 text-sm leading-6 text-[hsl(var(--muted-foreground))]">{entry.message}</p></div>)}<form onSubmit={(event) => { event.preventDefault(); if (comment.trim()) { onComment(comment.trim()); setComment(''); } }} className="flex gap-2 p-5"><input value={comment} onChange={(event) => setComment(event.target.value)} placeholder="Add an operational comment..." className="min-w-0 flex-1 rounded-lg border border-[hsl(var(--input))] bg-[#fafaf8] px-3 py-2.5 text-sm outline-none" /><Button type="submit" disabled={!comment.trim()}>Comment</Button></form></div></Card></div><div className="space-y-6"><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Activity</div><h2 className="mt-1 text-lg font-black">History ({workActivities.length})</h2></div><div className="p-5 space-y-4">{workActivities.slice(0, activityLimit).map((entry) => <div key={entry.id} className="flex gap-3"><div className={`mt-1 size-2 rounded-full ${entry.tone === 'warning' ? 'bg-red-500' : entry.tone === 'success' ? 'bg-emerald-500' : 'bg-[#f8c329]'}`} /><div><div className="text-sm"><span className="font-bold">{person(entry.actorId).name}</span> {entry.message}</div><div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{entry.createdAt}</div></div></div>)}{workActivities.length > activityLimit && <button type="button" onClick={() => setActivityLimit((n) => n + 25)} className="w-full rounded-lg border border-[hsl(var(--border))] py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer">Load more activity ({workActivities.length - activityLimit} remaining)</button>}</div></Card><Card className="p-5"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Responsibility chain</div><div className="mt-4 space-y-3 text-sm"><Chain label="Founder" value={person(item.founderId).name} /><Chain label="Manager" value={item.managerId ? person(item.managerId).name : 'Direct assignment'} /><Chain label="Team tasks" value={actor.role === 'Team member' ? `${relatedTasks.length} assigned to you` : `${relatedTasks.length} assigned`} /><Chain label="Time logged" value={hours(relatedTasks.reduce((sum, task) => sum + task.timeMinutes, 0))} /></div></Card></div></div>{taskOpen && <CreateTaskModal currentUser={actor} workId={item.id} onClose={() => setTaskOpen(false)} onCreate={(task) => { onAddTask(task); setTaskOpen(false); }} />}</>;
+  return <><div className="mb-5 flex items-center justify-between"><button onClick={onBack} className="inline-flex items-center gap-2 text-sm font-semibold text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"><ArrowLeft className="size-4" />Back</button>{actor.role === 'Founder' && onDeleteWork && <button type="button" onClick={() => { if (window.confirm(`Are you sure you want to permanently delete "${item.title}" and all its tasks?`)) onDeleteWork(item.id); }} className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-100 hover:border-red-300 transition"><Trash2 className="size-3.5" />Delete Work Initiative</button>}</div><SectionTitle eyebrow="Work detail" title={item.title} description={item.description || undefined} action={<Badge className={stageTone[item.stage]}>{item.stage}</Badge>} /><div className="grid gap-6 xl:grid-cols-[1.4fr_0.6fr]"><div className="space-y-6"><Card><div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-4"><Info label="Client" value={item.client || 'Internal'} /><Info label="Work type" value={item.workType} /><Info label="Deadline" value={formatDate(item.dueDate)} valueClass={isOverdue(item.dueDate) ? 'text-red-700' : ''} /><Info label="Manager" value={item.managerId ? person(item.managerId).name : item.directAssigneeId ? `Direct · ${person(item.directAssigneeId).name}` : 'Unassigned'} /></div><div className="border-t border-[hsl(var(--border))] px-5 py-4"><div className="mb-2 flex justify-between text-xs font-bold"><span>Overall progress</span><span>{item.progress}%</span></div><div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-[#f8c329]" style={{ width: `${item.progress}%` }} /></div></div></Card><Card><div className="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4"><div><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Work hierarchy</div><h2 className="mt-1 text-lg font-black">Tasks and execution</h2></div>{canManage && <Button onClick={() => setTaskOpen(true)}><Plus className="size-4" />{actor.role === 'Team member' ? 'Add my task' : 'Assign task'}</Button>}</div><div>{relatedTasks.map((task) => <TaskRow key={task.id} actor={actor} task={task} parentWork={item} onOpen={() => onOpen(item.id)} onUpdate={onUpdateTask} onStartTimer={onStartTimer} onDelete={onDeleteTask} />)}{relatedTasks.length === 0 && <p className="p-8 text-center text-sm text-[hsl(var(--muted-foreground))]">No tasks assigned to you for this work item.</p>}</div></Card><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Conversation</div><h2 className="mt-1 text-lg font-black">Comments</h2></div><div className="divide-y divide-[hsl(var(--border))]">{comments.filter((entry) => entry && entry.workId === item.id).map((entry) => <div key={entry.id} className="px-5 py-4"><div className="text-sm font-bold">{person(entry.authorId).name} <span className="ml-2 text-xs font-normal text-[hsl(var(--muted-foreground))]">{entry.createdAt}</span></div><p className="mt-1 text-sm leading-6 text-[hsl(var(--muted-foreground))]">{entry.message}</p></div>)}<form onSubmit={(event) => { event.preventDefault(); if (comment.trim()) { onComment(comment.trim()); setComment(''); } }} className="flex gap-2 p-5"><input value={comment} onChange={(event) => setComment(event.target.value)} placeholder="Add an operational comment..." className="min-w-0 flex-1 rounded-lg border border-[hsl(var(--input))] bg-[#fafaf8] px-3 py-2.5 text-sm outline-none" /><Button type="submit" disabled={!comment.trim()}>Comment</Button></form></div></Card></div><div className="space-y-6"><Card><div className="border-b border-[hsl(var(--border))] px-5 py-4"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Activity</div><h2 className="mt-1 text-lg font-black">History ({workActivities.length})</h2></div><div className="p-5 space-y-4">{workActivities.slice(0, activityLimit).map((entry) => <div key={entry.id} className="flex gap-3"><div className={`mt-1 size-2 rounded-full ${entry.tone === 'warning' ? 'bg-red-500' : entry.tone === 'success' ? 'bg-emerald-500' : 'bg-[#f8c329]'}`} /><div><div className="text-sm"><span className="font-bold">{person(entry.actorId).name}</span> {entry.message}</div><div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{entry.createdAt}</div></div></div>)}{workActivities.length > activityLimit && <button type="button" onClick={() => setActivityLimit((n) => n + 25)} className="w-full rounded-lg border border-[hsl(var(--border))] py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer">Load more activity ({workActivities.length - activityLimit} remaining)</button>}</div></Card><Card className="p-5"><div className="text-xs font-bold uppercase tracking-[0.16em] text-[hsl(var(--primary))]">Responsibility chain</div><div className="mt-4 space-y-3 text-sm"><Chain label="Founder" value={person(item.founderId).name} /><Chain label="Manager" value={item.managerId ? person(item.managerId).name : 'Direct assignment'} /><Chain label="Team tasks" value={actor.role === 'Team member' ? `${relatedTasks.length} assigned to you` : `${relatedTasks.length} assigned`} /><Chain label="Time logged" value={hours(relatedTasks.reduce((sum, task) => sum + task.timeMinutes, 0))} /></div></Card></div></div>{taskOpen && <CreateTaskModal currentUser={actor} workId={item.id} onClose={() => setTaskOpen(false)} onCreate={(task) => { onAddTask(task); setTaskOpen(false); }} />}</>;
 }
 
 function TaskRow({ actor, task, parentWork, onOpen, onUpdate, onStartTimer, onDelete }: { actor: Person; task: WorkTask; parentWork?: WorkItem; onOpen: () => void; onUpdate: (taskId: string, patch: Partial<WorkTask>, message: string) => void; onStartTimer: (taskId: string) => void; onDelete?: (taskId: string) => void }) {
@@ -9193,10 +9197,24 @@ function AppRouter() {
     }
   }, [signedIn, actor?.id, actor?.presence, handleLogout]);
   const addActivity = async (workId: string, message: string, tone: Activity['tone'] = 'normal') => { 
+    const fallbackItem: Activity = {
+      id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      workId: workId || 'system',
+      actorId: actor?.id || 'system',
+      message,
+      tone,
+      createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
     try {
-      const res = await apiPost<{item: Activity}>('/activities', { workId, actorId: actor.id, message, tone });
-      setActivities((all) => [res.item, ...all]);
-    } catch (err) { console.error(err); }
+      const res = await apiPost<{ item?: Activity }>('/activities', fallbackItem);
+      const saved = res?.item && res.item.id ? res.item : fallbackItem;
+      setActivities((all) => [saved, ...(all || []).filter(Boolean)]);
+      void syncActivityToFirestore(saved);
+    } catch (err) {
+      setActivities((all) => [fallbackItem, ...(all || []).filter(Boolean)]);
+      void syncActivityToFirestore(fallbackItem);
+      console.warn('addActivity notice:', err);
+    }
   };
   const openWork = (id: string) => setLocation(`/work/${id}`);
   const updateTask = async (taskId: string, patch: Partial<WorkTask>, message: string) => { 
@@ -9350,10 +9368,23 @@ function AppRouter() {
     void handleLogout('Logged out successfully after EOD checkout.');
   }, [actor?.id, handleLogout]);
   const addComment = async (workId: string, message: string) => { 
+    const fallbackComment: Comment = {
+      id: `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      workId: workId || 'work-general',
+      authorId: actor?.id || 'system',
+      message,
+      createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
     try {
-      const res = await apiPost<{item: Comment}>('/comments', { workId, authorId: actor.id, message });
-      setComments((all) => [...all, res.item]);
-    } catch (err) { console.error(err); }
+      const res = await apiPost<{ item?: Comment }>('/comments', fallbackComment);
+      const saved = res?.item && res.item.id ? res.item : fallbackComment;
+      setComments((all) => [...(all || []).filter(Boolean), saved]);
+      void syncRecordToFirestore('comments', saved.id, saved);
+    } catch (err) {
+      setComments((all) => [...(all || []).filter(Boolean), fallbackComment]);
+      void syncRecordToFirestore('comments', fallbackComment.id, fallbackComment);
+      console.warn('addComment notice:', err);
+    }
   };
   const createWork = async (data: { title: string; description?: string; client?: string; workType?: WorkType; priority: Priority; dueDate?: string; assigneeId: string }) => { 
     const assignee = person(data.assigneeId); 
@@ -9433,10 +9464,23 @@ function AppRouter() {
     }
   };
   const submitReport = async (data: Omit<ManagerReport, 'id' | 'managerId' | 'status' | 'createdAt'>) => { 
+    const fallbackReport: ManagerReport = {
+      id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ...data,
+      managerId: actor?.id || 'system',
+      status: 'Submitted',
+      createdAt: new Date().toISOString().slice(0, 10)
+    };
     try {
-      const res = await apiPost<{item: ManagerReport}>('/reports', { ...data, managerId: actor.id });
-      setReports((all) => [res.item, ...all]);
-    } catch (err) { console.error(err); }
+      const res = await apiPost<{ item?: ManagerReport }>('/reports', fallbackReport);
+      const saved = res?.item && res.item.id ? res.item : fallbackReport;
+      setReports((all) => [saved, ...(all || []).filter(Boolean)]);
+      void syncRecordToFirestore('reports', saved.id, saved);
+    } catch (err) {
+      setReports((all) => [fallbackReport, ...(all || []).filter(Boolean)]);
+      void syncRecordToFirestore('reports', fallbackReport.id, fallbackReport);
+      console.warn('submitReport notice:', err);
+    }
   };
   const addPerson = async (data: { name: string; email: string; password?: string; role: Role; managerId: string | null; department: string }) => {
     const newPerson: Person = {
